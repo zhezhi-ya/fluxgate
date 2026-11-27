@@ -1,0 +1,104 @@
+name: fluxgate
+
+services:
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    command:
+      - mysqld
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-fluxgate_root}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-fluxgate}
+      MYSQL_USER: ${MYSQL_USER:-fluxgate}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-fluxgate}
+      TZ: UTC
+    ports:
+      - "${MYSQL_HOST_PORT:-23306}:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u$$MYSQL_USER -p$$MYSQL_PASSWORD --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 25s
+
+  redis:
+    image: redis:7
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+    ports:
+      - "${REDIS_HOST_PORT:-26379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ============================================================================
+  # 以下应用与压测服务置于 "app" profile 占位，默认 `docker compose up` 不启动；
+  # 待后续里程碑（M2 Mock 上游 / M4 异步 Worker / M5+ 全容器联调）完成后按需启用：
+  #   docker compose --profile app up -d
+  # ============================================================================
+  gateway:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      MYSQL_DSN: mysql+asyncmy://${MYSQL_USER:-fluxgate}:${MYSQL_PASSWORD:-fluxgate}@mysql:3306/${MYSQL_DATABASE:-fluxgate}?charset=utf8mb4
+      REDIS_URL: redis://redis:6379/0
+      ADMIN_BOOTSTRAP_TOKEN: ${ADMIN_BOOTSTRAP_TOKEN:-change-me-admin-bootstrap-token}
+      FERNET_KEY: ${FERNET_KEY:-change-me-32-url-safe-base64-encoded-bytes=}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "${GATEWAY_HOST_PORT:-18000}:8000"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  workers:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    # TODO(M4): 实现 src/fluxgate/workers/__main__.py 后启用
+    command: ["python", "-m", "fluxgate.workers"]
+    environment:
+      MYSQL_DSN: mysql+asyncmy://${MYSQL_USER:-fluxgate}:${MYSQL_PASSWORD:-fluxgate}@mysql:3306/${MYSQL_DATABASE:-fluxgate}?charset=utf8mb4
+      REDIS_URL: redis://redis:6379/0
+      FERNET_KEY: ${FERNET_KEY:-change-me-32-url-safe-base64-encoded-bytes=}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  mock_upstream:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    # TODO(M2): 实现 mock_upstream/app.py 后启用
+    command: ["uvicorn", "mock_upstream.app:app", "--host", "0.0.0.0", "--port", "8001"]
+    ports:
+      - "${MOCK_UPSTREAM_HOST_PORT:-18001}:8001"
+
+volumes:
+  mysql_data:
+  redis_data:
