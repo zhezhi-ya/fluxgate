@@ -12,6 +12,21 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 AppEnv = Literal["dev", "test", "prod"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
+# .env.example / 文档中的公开示例占位值前缀；prod 一律拒绝（防止“复制 .env 只改 APP_ENV”上线）
+_PLACEHOLDER_PREFIX = "change-me"
+
+
+def _is_placeholder_secret(value: str) -> bool:
+    return value.strip().lower().startswith(_PLACEHOLDER_PREFIX)
+
+
+def _is_all_zero_fernet_key(raw_key: str) -> bool:
+    """合法 Fernet Key 解码后是否为全零 32 字节（``.env.example`` 的示例密钥）。"""
+    try:
+        return base64.urlsafe_b64decode(raw_key.encode("ascii")) == b"\x00" * 32
+    except (UnicodeEncodeError, binascii.Error, ValueError):
+        return False
+
 
 def _is_valid_fernet_key(raw_key: str) -> bool:
     """校验字符串是否为合法的 32 字节 URL-safe Base64 编码 Fernet 密钥。"""
@@ -161,14 +176,28 @@ class Settings(BaseSettings):
 
         if not self.admin_bootstrap_token.get_secret_value().strip():
             raise ValueError("ADMIN_BOOTSTRAP_TOKEN must not be empty when APP_ENV=prod")
+        if _is_placeholder_secret(self.admin_bootstrap_token.get_secret_value()):
+            raise ValueError(
+                "ADMIN_BOOTSTRAP_TOKEN must not be an example placeholder (change-me-*) "
+                "when APP_ENV=prod"
+            )
 
         raw_fernet = self.fernet_key.get_secret_value()
         if not raw_fernet.strip():
             raise ValueError("FERNET_KEY must not be empty when APP_ENV=prod")
 
+        if _is_placeholder_secret(raw_fernet):
+            raise ValueError(
+                "FERNET_KEY must not be an example placeholder (change-me-*) when APP_ENV=prod"
+            )
         if not _is_valid_fernet_key(raw_fernet):
             raise ValueError(
                 "FERNET_KEY must be a valid 32-byte urlsafe-base64 encoded key when APP_ENV=prod"
+            )
+        if _is_all_zero_fernet_key(raw_fernet):
+            raise ValueError(
+                "FERNET_KEY must not be the all-zero example key from .env.example "
+                "when APP_ENV=prod"
             )
         return self
 

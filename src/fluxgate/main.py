@@ -48,11 +48,16 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
 
 def create_app() -> FastAPI:
     """创建并配置 FastAPI 应用实例。"""
+    is_prod = get_settings().app_env == "prod"
     application = FastAPI(
         title="FluxGate",
         description="高并发大模型统一 API 网关与流式计费调度系统",
         version="0.1.0",
         lifespan=lifespan,
+        # prod 不暴露交互文档与 OpenAPI（避免未授权方枚举 /admin/* 接口定义）
+        docs_url=None if is_prod else "/docs",
+        redoc_url=None if is_prod else "/redoc",
+        openapi_url=None if is_prod else "/openapi.json",
     )
 
     register_exception_handlers(application)

@@ -56,11 +56,26 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     environment:
+      # 与 Settings 保持一致；APP_ENV=prod 时会校验密钥并拒绝示例占位值、关闭 /docs。
+      APP_ENV: ${APP_ENV:-dev}
       MYSQL_DSN: mysql+asyncmy://${MYSQL_USER:-fluxgate}:${MYSQL_PASSWORD:-fluxgate}@mysql:3306/${MYSQL_DATABASE:-fluxgate}?charset=utf8mb4
+      MYSQL_POOL_SIZE: ${MYSQL_POOL_SIZE:-10}
+      MYSQL_MAX_OVERFLOW: ${MYSQL_MAX_OVERFLOW:-20}
+      MYSQL_POOL_TIMEOUT: ${MYSQL_POOL_TIMEOUT:-30}
+      MYSQL_POOL_RECYCLE: ${MYSQL_POOL_RECYCLE:-1800}
       REDIS_URL: redis://redis:6379/0
-      ADMIN_BOOTSTRAP_TOKEN: ${ADMIN_BOOTSTRAP_TOKEN:-change-me-admin-bootstrap-token}
-      FERNET_KEY: ${FERNET_KEY:-change-me-32-url-safe-base64-encoded-bytes=}
+      REDIS_MAX_CONNECTIONS: ${REDIS_MAX_CONNECTIONS:-50}
+      REDIS_SOCKET_TIMEOUT: ${REDIS_SOCKET_TIMEOUT:-5.0}
+      REDIS_SOCKET_CONNECT_TIMEOUT: ${REDIS_SOCKET_CONNECT_TIMEOUT:-5.0}
+      # 密钥不提供回退值：留空时 dev 下 /admin/* 一律 401、渠道密钥接口 503；prod 下启动即失败。
+      ADMIN_BOOTSTRAP_TOKEN: ${ADMIN_BOOTSTRAP_TOKEN:-}
+      FERNET_KEY: ${FERNET_KEY:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      AUTH_L1_TTL_SECONDS: ${AUTH_L1_TTL_SECONDS:-5}
+      AUTH_L2_TTL_SECONDS: ${AUTH_L2_TTL_SECONDS:-1800}
+      AUTH_NULL_TTL_SECONDS: ${AUTH_NULL_TTL_SECONDS:-60}
+      CONCURRENCY_LEASE_TTL_SECONDS: ${CONCURRENCY_LEASE_TTL_SECONDS:-120}
+      QUOTA_RESERVATION_TTL_SECONDS: ${QUOTA_RESERVATION_TTL_SECONDS:-600}
     ports:
       - "${GATEWAY_HOST_PORT:-18000}:8000"
     depends_on:
@@ -78,10 +93,25 @@ services:
     # TODO(M4): 实现 src/fluxgate/workers/__main__.py 后启用
     command: ["python", "-m", "fluxgate.workers"]
     environment:
+      APP_ENV: ${APP_ENV:-dev}
       MYSQL_DSN: mysql+asyncmy://${MYSQL_USER:-fluxgate}:${MYSQL_PASSWORD:-fluxgate}@mysql:3306/${MYSQL_DATABASE:-fluxgate}?charset=utf8mb4
+      MYSQL_POOL_SIZE: ${MYSQL_POOL_SIZE:-10}
+      MYSQL_MAX_OVERFLOW: ${MYSQL_MAX_OVERFLOW:-20}
+      MYSQL_POOL_TIMEOUT: ${MYSQL_POOL_TIMEOUT:-30}
+      MYSQL_POOL_RECYCLE: ${MYSQL_POOL_RECYCLE:-1800}
       REDIS_URL: redis://redis:6379/0
-      FERNET_KEY: ${FERNET_KEY:-change-me-32-url-safe-base64-encoded-bytes=}
+      REDIS_MAX_CONNECTIONS: ${REDIS_MAX_CONNECTIONS:-50}
+      REDIS_SOCKET_TIMEOUT: ${REDIS_SOCKET_TIMEOUT:-5.0}
+      REDIS_SOCKET_CONNECT_TIMEOUT: ${REDIS_SOCKET_CONNECT_TIMEOUT:-5.0}
+      # Settings 在 prod 下对所有进程统一校验，故 workers 也需要同样的密钥（无回退值）。
+      ADMIN_BOOTSTRAP_TOKEN: ${ADMIN_BOOTSTRAP_TOKEN:-}
+      FERNET_KEY: ${FERNET_KEY:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      AUTH_L1_TTL_SECONDS: ${AUTH_L1_TTL_SECONDS:-5}
+      AUTH_L2_TTL_SECONDS: ${AUTH_L2_TTL_SECONDS:-1800}
+      AUTH_NULL_TTL_SECONDS: ${AUTH_NULL_TTL_SECONDS:-60}
+      CONCURRENCY_LEASE_TTL_SECONDS: ${CONCURRENCY_LEASE_TTL_SECONDS:-120}
+      QUOTA_RESERVATION_TTL_SECONDS: ${QUOTA_RESERVATION_TTL_SECONDS:-600}
     depends_on:
       mysql:
         condition: service_healthy
