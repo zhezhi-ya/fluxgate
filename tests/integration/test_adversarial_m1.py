@@ -193,12 +193,7 @@ class UnexpectedTenantCreated(AssertionError):
 @pytest.mark.parametrize(
     "body_kind",
     [
-        pytest.param(
-            "large",
-            marks=pytest.mark.xfail(
-                strict=True, raises=UnexpectedTenantCreated, reason="BUG-1: 超限请求体仍创建租户"
-            ),
-        ),
+        "large",
         "nested",
         pytest.param(
             "duplicate",
@@ -222,6 +217,12 @@ async def test_invalid_body_rejected(admin: httpx.AsyncClient, body_kind: str) -
     if resp.status_code == 201:
         raise UnexpectedTenantCreated(body_kind)
     assert 400 <= resp.status_code < 500
+    if body_kind == "large":
+        # BUG-1 已修复：超过 max_request_body_bytes（默认 1 MiB）-> 413 + OpenAI 兼容错误体
+        assert resp.status_code == 413
+        error = resp.json()["error"]
+        assert error["type"] == "invalid_request_error"
+        assert error["code"] == "request_entity_too_large"
 
 
 @pytest.mark.parametrize(
@@ -269,9 +270,6 @@ class RouteStatusMismatch(AssertionError):
 method_status = pytest.mark.xfail(
     strict=True, raises=RouteStatusMismatch, reason="BUG-3: 未鉴权方法返回 405"
 )
-slash_status = pytest.mark.xfail(
-    strict=True, raises=RouteStatusMismatch, reason="BUG-4: 未鉴权尾斜杠返回 307"
-)
 
 
 @pytest.mark.parametrize(
@@ -279,7 +277,7 @@ slash_status = pytest.mark.xfail(
     [
         pytest.param("HEAD", "/admin/tenants", marks=method_status),
         pytest.param("OPTIONS", "/admin/tenants", marks=method_status),
-        pytest.param("GET", "/admin/tenants/", marks=slash_status),
+        ("GET", "/admin/tenants/"),  # BUG-4 已修复：关闭 redirect_slashes，不再 307
         ("GET", "/admin//tenants"),
         ("GET", "/ADMIN/tenants"),
         ("GET", "/admin/../admin/tenants"),
@@ -291,8 +289,7 @@ async def test_anonymous_route_status(anon: httpx.AsyncClient, method: str, path
     response = await anon.request(method, path, follow_redirects=False)
     if method in ("HEAD", "OPTIONS") and response.status_code == 405:
         raise RouteStatusMismatch(405)
-    if path.endswith("/") and response.status_code == 307:
-        raise RouteStatusMismatch(307)
+    assert response.status_code != 307
     assert response.status_code in (401, 404)
 
 

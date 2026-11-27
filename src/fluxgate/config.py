@@ -130,6 +130,13 @@ class Settings(BaseSettings):
         description="是否允许渠道 base_url 使用回环/私网/localhost 主机（prod 默认 False）",
     )
 
+    # 请求体大小上限（字节）：纯 ASGI 中间件对 Content-Length 与流式分块累计计数，超限返回 413
+    max_request_body_bytes: int = Field(
+        default=1024 * 1024,
+        ge=1,
+        description="请求体大小上限（字节，默认 1 MiB；管理端请求体足够，M2 可按需调大）",
+    )
+
     # 可观测配置
     log_level: LogLevel = Field(
         default="INFO",

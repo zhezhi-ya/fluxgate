@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from fluxgate.api.admin import router as admin_router
 from fluxgate.api.middlewares import (
+    RequestBodyLimitMiddleware,
     TraceMiddleware,
     UnhandledErrorMiddleware,
     register_exception_handlers,
@@ -48,7 +49,8 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
 
 def create_app() -> FastAPI:
     """创建并配置 FastAPI 应用实例。"""
-    is_prod = get_settings().app_env == "prod"
+    settings = get_settings()
+    is_prod = settings.app_env == "prod"
     application = FastAPI(
         title="FluxGate",
         description="高并发大模型统一 API 网关与流式计费调度系统",
@@ -58,10 +60,16 @@ def create_app() -> FastAPI:
         docs_url=None if is_prod else "/docs",
         redoc_url=None if is_prod else "/redoc",
         openapi_url=None if is_prod else "/openapi.json",
+        # 关闭尾斜杠 307 重定向：/admin/tenants/ 与 /admin/tenants 语义不同，未命中即 404/401
+        redirect_slashes=False,
     )
 
     register_exception_handlers(application)
     application.add_middleware(UnhandledErrorMiddleware)
+    # 位于 Audit 之内、Unhandled 之外：413 也会被审计并带 X-Request-ID
+    application.add_middleware(
+        RequestBodyLimitMiddleware, max_bytes=settings.max_request_body_bytes
+    )
     application.add_middleware(AdminAuditMiddleware)
     application.add_middleware(TraceMiddleware)
 

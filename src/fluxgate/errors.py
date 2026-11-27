@@ -22,6 +22,7 @@ _HTTP_STATUS_ERROR_MAP: dict[int, tuple[str, str]] = {
     404: ("not_found_error", "not_found"),
     405: ("invalid_request_error", "method_not_allowed"),
     409: ("conflict_error", "conflict"),
+    413: ("invalid_request_error", "request_entity_too_large"),
     422: ("invalid_request_error", "validation_error"),
     429: ("rate_limit_error", "rate_limit_exceeded"),
     503: ("service_unavailable", "service_unavailable"),
