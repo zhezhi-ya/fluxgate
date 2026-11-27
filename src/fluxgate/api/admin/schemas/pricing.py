@@ -1,15 +1,19 @@
 """管理端模型定价配置请求与响应 Pydantic 模型（对应 DEV_SPEC 第 6.3、6.6.1 章）。"""
 
-import re
 from datetime import datetime
 from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
+from fluxgate.core.model_names import (
+    MODEL_NAME_MAX_LENGTH,
+    MODEL_NAME_PATTERN,
+    validate_model_name,
+)
 from fluxgate.errors import ValidationFailedError
 from fluxgate.storage.mysql.models import ModelPricing
 
-MAX_MODEL_NAME_LENGTH = 128
+MAX_MODEL_NAME_LENGTH = MODEL_NAME_MAX_LENGTH
 # 上限取 10^12 微元/百万 Token（即 100 万元/1M Token），确保 M4 预冻结计算
 # max_tokens(<=10^6) * price_per_1m(<=10^12) <= 10^18 < INT64_MAX(9.22*10^18) 永不溢出。
 MAX_MICROS_PER_1M = 1_000_000_000_000
@@ -17,23 +21,13 @@ MIN_DEFAULT_MAX_TOKENS = 1
 MAX_DEFAULT_MAX_TOKENS = 1_000_000
 DEFAULT_MODEL_MAX_TOKENS = 4096
 
-MODEL_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
-
 
 def validate_pricing_model_name(raw_model_name: str) -> str:
-    """校验路径参数中的 ``model_name`` 字符集与长度（非法时抛出 422 ValidationFailedError）。"""
-    if len(raw_model_name) < 1 or len(raw_model_name) > MAX_MODEL_NAME_LENGTH:
-        raise ValidationFailedError(
-            f"model_name length must be between 1 and {MAX_MODEL_NAME_LENGTH}",
-            param="model_name",
-        )
-    if not MODEL_NAME_PATTERN.fullmatch(raw_model_name):
-        raise ValidationFailedError(
-            "model_name must start with an ASCII letter or digit and contain only "
-            "ASCII letters, digits, '.', '_', ':', or '-'",
-            param="model_name",
-        )
-    return raw_model_name
+    """按公共模型名契约校验路径参数 ``model_name``（非法时抛出 422 ValidationFailedError）。"""
+    try:
+        return validate_model_name(raw_model_name)
+    except ValueError as exc:
+        raise ValidationFailedError(f"Invalid model_name: {exc}", param="model_name") from None
 
 
 class PricingUpsertRequest(BaseModel):

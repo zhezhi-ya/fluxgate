@@ -68,6 +68,9 @@ def test_settings_from_env_and_dotenv(
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
+    # 隔离外部环境（例如集成测试用的 MYSQL_DSN/REDIS_URL）：本用例只验证 .env 与显式 env 的优先级
+    for key in ("MYSQL_DSN", "REDIS_URL", "FERNET_KEY", "LOG_LEVEL", "AUTH_L1_TTL_SECONDS"):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("ADMIN_BOOTSTRAP_TOKEN", "env-override-admin-secret")
 
     settings = Settings()

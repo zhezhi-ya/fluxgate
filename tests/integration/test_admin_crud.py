@@ -759,7 +759,7 @@ async def test_all_endpoints_404_and_422_branches(
                 "weight": 0,
             },
         ),
-        # PUT /channels/{id}/models: 请求体内 logical_model 重复（标识符大小写敏感，仅完全相同才算重复）
+        # PUT /channels/{id}/models: 请求体内 logical_model 完全相同才算重复（标识符大小写敏感）
         await ac.put(
             f"/admin/channels/{channel_id}/models",
             json=[

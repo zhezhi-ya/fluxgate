@@ -1,6 +1,5 @@
 """管理端上游渠道与模型映射请求/响应 Pydantic 模型（对应 DEV_SPEC 第 6.4、6.6.1 章）。"""
 
-import re
 from datetime import datetime
 from enum import StrEnum
 from typing import Self
@@ -16,6 +15,7 @@ from pydantic import (
     model_validator,
 )
 
+from fluxgate.core.model_names import MODEL_NAME_MAX_LENGTH, validate_model_name
 from fluxgate.storage.mysql.models import ChannelModel, UpstreamChannel
 
 MAX_CHANNEL_NAME_LENGTH = 128
@@ -25,10 +25,8 @@ MAX_PRIORITY = 10_000
 MAX_WEIGHT = 10_000
 MIN_TIMEOUT_MS = 1
 MAX_TIMEOUT_MS = 600_000
-MAX_MODEL_IDENTIFIER_LENGTH = 128
+MAX_MODEL_IDENTIFIER_LENGTH = MODEL_NAME_MAX_LENGTH
 MAX_CHANNEL_MODELS_BATCH = 500
-
-_MODEL_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$")
 
 
 class ProviderType(StrEnum):
@@ -210,12 +208,8 @@ class ChannelModelItemRequest(BaseModel):
     @field_validator("logical_model", "upstream_model")
     @classmethod
     def _validate_model_identifier(cls, value: str) -> str:
-        if not _MODEL_IDENTIFIER_RE.fullmatch(value):
-            raise ValueError(
-                "Model identifier must start with alphanumeric and contain only "
-                "letters, digits, '.', '_', ':', '/', '@', or '-'"
-            )
-        return value
+        # 与 pricing 共用公共模型名校验器（fluxgate.core.model_names）
+        return validate_model_name(value)
 
 
 class ChannelModelResponse(BaseModel):

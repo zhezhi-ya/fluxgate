@@ -1,6 +1,8 @@
 """Make identifier columns binary (case-sensitive) collated.
 
-M1 评审【严重-1】：``request_id`` / 模型名等标识符此前继承表级 ``utf8mb4_unicode_ci``（大小写不敏感），
+M1 评审【严重-1】：``request_id`` / 模型名等标识符此前继承表级 ``utf8mb4_unicode_ci``
+（大小写不敏感），
+导致 ``Order-Abc`` 与 ``Order-abc`` 两笔独立充值被 ``uk_request_id`` 误判为重复，且与 Redis Key
 导致 ``Order-Abc`` 与 ``Order-abc`` 两笔独立充值被 ``uk_request_id`` 误判为重复，且与 Redis Key
 （二进制、大小写敏感）语义不一致。本迁移将下列列改为二进制排序规则（DEV_SPEC 9 章强约束 7）：
 

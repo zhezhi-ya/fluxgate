@@ -3,7 +3,8 @@
 路由约定：
 - 本模块自身**不带** ``/admin`` 前缀，由 ``fluxgate.api.admin`` 聚合器统一附加
   ``prefix="/admin"`` 与鉴权依赖。
-- ``PUT /pricings/{model_name}`` 底层采用 MySQL ``INSERT ... ON DUPLICATE KEY UPDATE`` 原子 upsert。
+- ``PUT /pricings/{model_name:path}`` 底层采用 MySQL ``INSERT ... ON DUPLICATE KEY UPDATE``
+  原子 upsert。
 """
 
 from typing import Annotated
@@ -26,7 +27,7 @@ router = APIRouter(tags=["admin-pricing"], route_class=AdminAPIRoute)
 
 
 @router.put(
-    "/pricings/{model_name}",
+    "/pricings/{model_name:path}",
     response_model=PricingResponse,
 )
 async def upsert_pricing(
@@ -48,6 +49,8 @@ async def upsert_pricing(
     return PricingResponse.from_orm_model(pricing)
 
 
+# 注意：静态路由 ``GET /pricings`` 必须先于
+# ``/pricings/{model_name:path}`` 注册，避免被 path 参数吞掉。
 @router.get(
     "/pricings",
     response_model=PricingListResponse,
@@ -68,7 +71,7 @@ async def list_pricings(
 
 
 @router.get(
-    "/pricings/{model_name}",
+    "/pricings/{model_name:path}",
     response_model=PricingResponse,
 )
 async def get_pricing(

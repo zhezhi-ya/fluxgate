@@ -22,7 +22,9 @@ async def test_idempotency_keys_differing_only_by_case_are_independent_recharges
     third = await _recharge(admin, tid, 250, "ORDER-ABC")  # 金额不同也不应被误报 409
 
     assert [first.status_code, second.status_code, third.status_code] == [201, 201, 201]
-    assert len({first.json()["ledger_id"], second.json()["ledger_id"], third.json()["ledger_id"]}) == 3
+    assert (
+        len({first.json()["ledger_id"], second.json()["ledger_id"], third.json()["ledger_id"]}) == 3
+    )
     assert first.json()["request_id"] == f"recharge:{tid}:Order-Abc"
     assert second.json()["request_id"] == f"recharge:{tid}:Order-abc"
     assert await _ledger_count(app, tid) == 3
@@ -104,7 +106,7 @@ async def test_channel_logical_model_is_case_sensitive_and_exact_duplicates_reje
 
 
 async def test_unique_keys_remain_effective_and_case_sensitive(app: FastAPI) -> None:
-    """uk_request_id / uk_model_name / uk_channel_logical_model / uk_key_hash 仍有效且区分大小写。"""
+    """uk_request_id / uk_model_name / uk_channel_logical_model / uk_key_hash 有效且区分大小写。"""
     engine = app.state.mysql_engine
 
     async def run(sql: str, **params: object) -> None:
@@ -138,7 +140,8 @@ async def test_unique_keys_remain_effective_and_case_sensitive(app: FastAPI) -> 
         await run(mapping_sql, m="Alpha")
 
     key_sql = (
-        "INSERT INTO api_keys (tenant_id, name, key_prefix, key_hash) VALUES (1, 'k', 'fg-12345', :h)"
+        "INSERT INTO api_keys (tenant_id, name, key_prefix, key_hash) "
+        "VALUES (1, 'k', 'fg-12345', :h)"
     )
     await run(key_sql, h="a" * 64)
     await run(key_sql, h="A" * 64)

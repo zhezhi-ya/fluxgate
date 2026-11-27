@@ -372,13 +372,17 @@ async def test_migration_0002_upgrade_downgrade_round_trip_on_real_mysql() -> No
         async with engine.connect() as conn:
             kept = (
                 await conn.execute(
-                    text("SELECT request_id FROM quota_ledgers WHERE request_id = 'recharge:1:Keep'")
+                    text(
+                        "SELECT request_id FROM quota_ledgers WHERE request_id = 'recharge:1:Keep'"
+                    )
                 )
             ).all()
             # 二进制排序规则下大小写不同即不同
             miss = (
                 await conn.execute(
-                    text("SELECT request_id FROM quota_ledgers WHERE request_id = 'recharge:1:keep'")
+                    text(
+                        "SELECT request_id FROM quota_ledgers WHERE request_id = 'recharge:1:keep'"
+                    )
                 )
             ).all()
         assert len(kept) == 1 and miss == []
