@@ -1,0 +1,441 @@
+# FluxGate 开发规格说明书 (DEV_SPEC)
+
+> **项目定位**：基于 Python (`FastAPI` + `MySQL 8.0` + `Redis 7`) 构建的**高并发大模型统一 API 网关与流式计费调度系统**。
+> **版本**：v1.1（在 v1.0 基础上经统筹审计修订，修订清单见 [第 10 章](#10-审计修订记录v10--v11)；带 ⚠️ 标记的条目是尚待负责人拍板的决策，见 [第 12 章](#12-待决策事项)）
+
+---
+
+## 目录
+
+1. [项目背景与核心目标](#1-项目背景与核心目标)
+2. [范围边界（做什么 / 不做什么）](#2-范围边界做什么--不做什么)
+3. [宏观系统架构全景](#3-宏观系统架构全景)
+4. [核心业务链路时序](#4-核心业务链路时序)
+5. [项目目录结构设计](#5-项目目录结构设计)
+6. [核心功能模块详解](#6-核心功能模块详解)
+7. [存储层设计（MySQL 表结构 + Redis Key 规范）](#7-存储层设计)
+8. [技术选型与工程约定](#8-技术选型与工程约定)
+9. [里程碑、验收标准与测试策略](#9-里程碑验收标准与测试策略)
+10. [审计修订记录（v1.0 → v1.1）](#10-审计修订记录v10--v11)
+11. [多 Agent 协作与交付规范](#11-多-agent-协作与交付规范)
+12. [待决策事项](#12-待决策事项)
+13. [面试高频考点映射](#13-面试高频考点映射)
+
+---
+
+## 1. 项目背景与核心目标
+
+### 1.1 解决的真实痛点
+
+企业接入多个大模型供应商（DeepSeek、通义千问、OpenAI 等）时，直接裸调官方 API 会遇到四个典型的高并发后端难题：
+
+1. **流式计费防超扣（AI 时代的“秒杀超卖”）**：大模型采用 `SSE` 流式输出，请求发起时**无法预知最终 Token 数**。同一租户瞬间并发 50 个请求，传统“先查余额 → 调模型 → 结束后扣费”会导致余额透支。
+2. **传统限流失效**：1 个 32K 上下文请求的开销相当于普通请求的数百倍，必须同时控制 **RPM（请求频率）**、**TPM（每分钟 Token）**、**并发活跃流数**。
+3. **上游脆弱性**：第三方接口常见超时、`429`、`5xx` 抖动，需要熔断、重试、跨渠道降级。
+4. **高频鉴权与日志写放大**：每次调用都校验密钥与配额，并记录 TTFT/延迟/Token；直写 MySQL 会打满连接池。
+
+### 1.2 项目核心目标
+
+**FluxGate** 提供兼容 **OpenAI Chat Completions 协议** 的异步网关：
+
+- **统一接入**：下游只需把 OpenAI SDK 的 `base_url` 指向 FluxGate。
+- **零超扣流式计费闭环**：Redis + Lua 原子预冻结 → 流式计量 → 结束/断连多退少补 → Redis Stream 异步落库 MySQL → 定时对账兜底。
+- **高可用流量治理**：多级缓存鉴权、多维原子限流、分布式熔断、首包前故障转移。
+- **内置压测沙箱**：自带可模拟 TTFT、逐字输出、偶发 429/500 的 **Mock LLM Server**，无需真实 Key 即可压测。
+
+### 1.3 一致性模型（v1.1 新增，全文设计的总纲）
+
+| 数据 | 真相源（Source of Truth） | 说明 |
+| :--- | :--- | :--- |
+| 租户**资金余额** | **MySQL** `tenants.balance_micros` | 经 Stream 异步落库，存在秒级延迟；**最终一致** |
+| 实时**可用额度** | Redis `quota:balance:{tenant_id}` | MySQL 余额的“热副本”，负责高并发原子预冻结；**以 MySQL 为准可重建** |
+| 在途冻结 | Redis `quota:reservation:{req_id}` | 仅存活于请求生命周期内，超时由对账回收 |
+| 资金变动事实 | MySQL `quota_ledgers`（`request_id` 唯一） | 所有资金变动的审计依据，幂等写入 |
+
+**核心不变式（对账与压测均以此验收）**：
+`MySQL.balance − Σ(Stream 中未落库的消费) = Redis.balance + Σ(在途 reservation 的冻结额)`
+
+---
+
+## 2. 范围边界（做什么 / 不做什么）
+
+**In Scope（v1）**：`POST /v1/chat/completions`（同步 + SSE 流式）、`GET /v1/models`、多租户/API Key/渠道/定价管理 API、限流、计费、路由熔断、审计日志、Mock 上游、压测。
+
+**Out of Scope（v1 明确不做，防范围蔓延）**：`/v1/embeddings` 等其他端点；多模态/图片计费；`function calling` 的深度计费语义（仅透传）；Web 管理前端；Redis Cluster 与 MySQL 主从/分库分表（⚠️ 见决策 D2）；支付对接（充值仅为管理端 API）。
+
+---
+
+## 3. 宏观系统架构全景
+
+系统分为 **数据面（高频对话代理）**、**控制面（租户/密钥/渠道/账单管理）**、**异步后台面（消费队列、批量写库、对账）**：
+
+```mermaid
+flowchart TB
+    subgraph Clients["下游接入方"]
+        SDK["OpenAI SDK / Agent 应用 / Locust"]
+        Admin["管理员 / 租户管控请求"]
+    end
+
+    subgraph FluxGate["FluxGate 服务进程 (FastAPI ASGI，可多实例)"]
+        subgraph DataPlane["数据面 /v1/*"]
+            Auth["1. 多级缓存鉴权"]
+            Limiter["2. 多维原子限流"]
+            PreFreeze["3. 额度预冻结"]
+            Router["4. 路由 + 熔断 + 首包前重试"]
+            StreamProxy["5. SSE 流式代理与计量"]
+            Settle["6. 幂等结算 (shielded)"]
+        end
+        subgraph ControlPlane["控制面 /admin/* (独立管理员鉴权)"]
+            TenantAPI["租户与充值"]
+            KeyAPI["API Key 签发/吊销"]
+            ChannelAPI["渠道/模型/定价配置"]
+            StatsAPI["账单与报表"]
+        end
+        Ops["/healthz /readyz /metrics"]
+    end
+
+    subgraph Storage["状态与持久化层"]
+        Redis[("Redis 7 (AOF everysec)<br/>缓存 / Lua / 熔断 / Stream / PubSub")]
+        MySQL[("MySQL 8.0<br/>租户 / Key / 渠道 / 定价 / 流水 / 日志")]
+    end
+
+    subgraph Workers["独立 Worker 进程 (python -m fluxgate.workers)"]
+        BillingWorker["账务消费 Worker<br/>(Consumer Group + XAUTOCLAIM)"]
+        LogWorker["审计日志批量落库 Worker"]
+        Reaper["对账与僵尸预占回收<br/>(分布式锁单实例执行)"]
+    end
+
+    subgraph Upstreams["上游"]
+        DeepSeek["DeepSeek"]
+        Qwen["通义千问"]
+        OpenAI["OpenAI 兼容"]
+        MockLLM["Mock LLM Server"]
+    end
+
+    SDK --> Auth --> Limiter --> PreFreeze --> Router --> StreamProxy --> Settle
+    Admin --> ControlPlane
+    Auth <--> Redis
+    Auth -.->|未命中回源| MySQL
+    Limiter <--> Redis
+    PreFreeze <--> Redis
+    Router <--> Redis
+    Settle --> Redis
+    ControlPlane <--> MySQL
+    ControlPlane -->|Pub/Sub 失效| Redis
+    StreamProxy <--> DeepSeek & Qwen & OpenAI & MockLLM
+    Redis ==>|XREADGROUP| BillingWorker ==>|ACID 事务| MySQL
+    Redis ==>|XREADGROUP| LogWorker ==>|Bulk Insert| MySQL
+    Reaper <--> Redis
+    Reaper <--> MySQL
+```
+
+---
+
+## 4. 核心业务链路时序
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Client as 客户端
+    participant GW as FluxGate 数据面
+    participant Redis as Redis 7
+    participant Upstream as 上游 LLM
+    participant Worker as 异步 Worker
+    participant MySQL as MySQL 8.0
+
+    Client->>GW: POST /v1/chat/completions (Bearer fg-xxx, stream=true)
+
+    Note over GW,MySQL: 阶段一：多级缓存鉴权
+    GW->>GW: sha256(key) 查 L1 (TTL 5s) → L2 Redis → 回源 MySQL(单飞+互斥锁，空值防穿透)
+
+    Note over GW,Redis: 阶段二：限流 + 额度预冻结 (两个独立 Lua，见 6.2/6.3)
+    GW->>GW: 估算 prompt_tokens 与 max_freeze (max_tokens 缺省取模型默认值并设上限)
+    GW->>Redis: Lua① 限流 (RPM/TPM/并发租约)
+    GW->>Redis: Lua② 预冻结 (余额>=max_freeze 才扣减并建 reservation)
+    alt 任一失败
+        GW->>Redis: 释放已占用的限流/并发资源
+        GW-->>Client: 429 / 402 标准错误 JSON (此时尚未发送 SSE 头)
+    end
+
+    Note over GW,Upstream: 阶段三：首包前连接 + 容错 (关键：拿到上游首个 chunk 之后才向客户端发响应头)
+    GW->>Upstream: 异步流式请求 (渠道 A)
+    alt 首包到达前 超时/429/5xx/连接失败
+        GW->>Redis: 记录失败指标 (达阈值熔断 OPEN)
+        GW->>Upstream: 切换渠道 B 重试 (有重试上限)
+    end
+    GW-->>Client: 200 + text/event-stream，开始透传 (记录 TTFT)
+    loop 逐块透传
+        Upstream-->>GW: data: chunk
+        GW-->>Client: 透传，同时累计输出文本
+    end
+
+    Note over GW,Redis: 阶段四：结算 (asyncio.shield 包裹的 finally，正常/断连/取消均执行)
+    GW->>GW: 取上游 usage；缺失则 tiktoken 兜底计算 actual_cost
+    GW->>Redis: Lua③ 结算 (幂等：多退少补 + 释放并发槽 + 修正 TPM + XADD 账单/日志 Stream)
+
+    Note over Redis,MySQL: 阶段五：异步落库与对账
+    Redis-->>Worker: 消费者组拉取
+    Worker->>MySQL: 单事务：INSERT quota_ledgers(唯一键幂等) + UPDATE tenants 余额(原子增量)
+    Worker->>MySQL: 日志攒批 Bulk Insert
+```
+
+---
+
+## 5. 项目目录结构设计
+
+```text
+fluxgate/                              # 工作区根目录 (H:\Project\后端)
+├── DEV_SPEC.md                        # 本文档
+├── README.md
+├── pyproject.toml                     # 依赖 / ruff / mypy / pytest 配置
+├── docker-compose.yml                 # MySQL + Redis + gateway + workers + mock_upstream
+├── Dockerfile
+├── .env.example
+├── alembic.ini
+├── migrations/                        # Alembic 迁移脚本
+├── scripts/                           # 初始化管理员、造数、一键压测等辅助脚本
+│
+├── src/fluxgate/
+│   ├── main.py                        # FastAPI 入口 (lifespan 管理连接池；优雅停机 drain 活跃流)
+│   ├── config.py                      # Pydantic Settings
+│   ├── logging.py                     # 结构化日志 (JSON，带 request_id)
+│   ├── errors.py                      # 业务异常体系 + OpenAI 兼容错误格式
+│   │
+│   ├── api/
+│   │   ├── middlewares/               # trace(X-Request-ID) / error_handler
+│   │   ├── deps.py                    # 依赖注入 (DB/Redis/鉴权)
+│   │   ├── ops.py                     # /healthz /readyz /metrics
+│   │   ├── v1/                        # chat.py / models.py
+│   │   └── admin/                     # auth.py(管理员鉴权) / tenants / api_keys / channels / pricing / analytics
+│   │
+│   ├── core/
+│   │   ├── auth/key_authenticator.py
+│   │   ├── ratelimit/limiter.py
+│   │   ├── billing/{tokenizer,pricing,quota_manager}.py
+│   │   ├── router/{load_balancer,circuit_breaker,failover_executor}.py
+│   │   └── proxy/
+│   │       ├── stream_proxy.py
+│   │       └── adapters/{base,openai_compat,mock_adapter}.py
+│   │
+│   ├── storage/
+│   │   ├── mysql/{session,models}.py + repositories/
+│   │   └── redis/
+│   │       ├── client.py              # 连接池 + Lua 脚本 SCRIPT LOAD / EVALSHA 封装
+│   │       └── lua/                   # rate_limit / quota_prefreeze / quota_settle / quota_reclaim / safe_unlock
+│   │
+│   └── workers/
+│       ├── __main__.py                # 统一入口：python -m fluxgate.workers
+│       ├── billing_consumer.py
+│       ├── log_batch_writer.py
+│       └── reconciler.py
+│
+├── mock_upstream/app.py               # 可配置延迟/吐字速率/故障注入的 Mock LLM
+├── benchmarks/locustfile.py
+└── tests/{unit,integration,e2e}/
+```
+
+---
+
+## 6. 核心功能模块详解
+
+### 6.1 API Key 管理与多级缓存鉴权 (`core/auth`)
+
+- **安全存储**：库内仅存 `key_prefix`（前 8 位）与 `key_hash = SHA-256(raw_key)`；明文仅签发时展示一次。密钥为 ≥32 字节高熵随机串，故用快速哈希即可（无需 bcrypt）；比较使用常量时间比较。
+- **二级缓存**：L1 `TTLCache`（5s）+ L2 Redis（30min + 0~300s 随机抖动防雪崩）。
+- **防穿透**：不存在的 Key 写哨兵 `__NULL__`（TTL 60s）。
+- **防击穿**：进程内 Singleflight + Redis 短租约互斥锁（锁释放用 `safe_unlock.lua`，比对 owner）。
+- **一致性**：先更新 MySQL → 删 Redis → Pub/Sub 广播清 L1。**Pub/Sub 是 at-most-once，可能丢消息**，因此 L1 的 5s TTL 是一致性的兜底上界（文档明确承诺“吊销最坏 5s 内全实例生效”）。
+- **渠道上游密钥**：`upstream_channels.api_key_enc` 使用 `Fernet`（主密钥来自环境变量）加密存储，日志与 API 响应中一律脱敏。
+
+### 6.2 多维原子限流 (`core/ratelimit` + `rate_limit.lua`)
+
+维度归属（v1.1 明确）：**RPM / TPM 按 API Key；并发活跃流数与额度按租户**。
+
+1. **RPM**：滑动窗口（`ZSET`，score=时间戳；精度优于固定窗口计数）。
+2. **TPM**：令牌桶（`Hash`：`tokens`,`ts`，Lua 内按时间差补充令牌）。请求入口按**预估 prompt_tokens + max_tokens** 扣减；**结算时按实际用量回补差额**（避免 TPM 被预估值长期高估）。
+3. **并发租约**：`ZSET`（`member=request_id`，`score=过期时间戳`）。每次进入 Lua 先 `ZREMRANGEBYSCORE` 清理过期成员再 `ZCARD` 判限。**流式期间由网关每 30s 续租一次（更新 score）**，租约 TTL 默认 120s，避免长对话被误判过期，同时进程被强杀后最多 120s 自愈。
+4. 被拒绝时返回标准 `429`，带 `Retry-After` 与限流维度说明。
+
+### 6.3 流式预冻结与多退少补计费 (`core/billing`)
+
+1. **单位**：金额统一为 `BIGINT` **微元**（1 元 = 1,000,000 微元）。**单价按“每百万 Token 的微元数”存储**（避免“每千 Token”在低价模型上的取整损失），费用计算统一**向上取整（ceil）**，规则写入 `pricing.py` 单测。
+2. **预冻结 (`quota_prefreeze.lua`)**：`max_freeze = prompt_tokens×输入单价 + max_tokens×输出单价`（`max_tokens` 未传时取模型 `default_max_tokens`，且受租户/全局上限约束）。Lua 原子校验并扣减 `quota:balance`，创建 `quota:reservation:{req_id}`（Hash：tenant、max_freeze、created_at），登记 `quota:inflight_zset`。余额 Key 不存在时（冷启动/被驱逐）由**带锁的懒加载**从 MySQL 重建，禁止并发重复加载。
+3. **流式计量 (`stream_proxy.py`)**：向上游注入 `stream_options.include_usage=true` 以获取官方精确用量；同时累计已透传文本。**断连/断流且无 usage 时用 `tiktoken` 兜底**——注意 tiktoken 对非 OpenAI 模型仅是近似值，文档与日志中标注 `usage_source=upstream|estimated`，估算值不得超过 `max_freeze`。
+4. **结算 (`quota_settle.lua`)**：以 `reservation` 是否存在作为幂等开关（存在才结算并删除）；退还 `max_freeze − actual_cost`，释放并发租约、修正 TPM，并在**同一 Lua 内 `XADD`** 账单事件（`stream:billing_ledger`）与日志事件（`stream:request_logs`），保证“缓存结算”与“消息投递”原子。
+5. **结算的可靠触发（v1.1 新增）**：Starlette 的流式响应在客户端断开时会 **cancel 生成器任务**，普通 `finally` 里的 `await` 可能被二次取消打断。必须使用 `asyncio.shield` 将结算协程与取消隔离（或投递到独立的后台 Task），并有单测覆盖“断连/取消/上游异常”三种场景。
+6. **异步落库 (`billing_consumer.py`)**：消费者组读取 → **单个 MySQL 事务**内 `INSERT quota_ledgers`（`request_id` 唯一键，重复则视为已处理并 ACK）+ `UPDATE tenants SET balance_micros = balance_micros − ? WHERE id=?`（**原子增量更新**，不依赖乐观锁 version）。异常重试超过 N 次转入死信 Stream。启动与定期执行 `XAUTOCLAIM` 接管崩溃消费者遗留的 Pending 消息。
+7. **僵尸预占回收 (`reconciler.py` + `quota_reclaim.lua`)**：每分钟扫描 `quota:inflight_zset` 中超期项，**经由与结算同一份幂等逻辑**（reservation 不存在则跳过）全额退还冻结额。⚠️ **回收策略：全额退款（宁可少收不可多收）**，见决策 D5。同时执行 Redis ↔ MySQL 对账（第 1.3 节不变式），偏差超阈值告警并按 MySQL 修正 Redis。
+8. **充值**：MySQL 事务内（`tenants` 增加 + `quota_ledgers` 写 `RECHARGE` 流水，以客户端幂等键防重复充值）提交成功后，再对 Redis 余额 `INCRBY`；失败由对账任务补偿。
+9. **Redis 持久化（v1.1 新增）**：Redis 开启 AOF `everysec`；明确“Redis 宕机最多丢失约 1s 的账务事件”这一已知风险，并由对账任务以 MySQL 为准兜底。
+
+### 6.4 路由、负载均衡与分布式熔断 (`core/router`)
+
+- **模型映射**：下游传逻辑模型名，网关查找可用渠道。
+- **调度**：先按 `priority` 分组，同组内按 `weight` 加权随机。
+- **三态熔断**：Redis 滑动窗口统计 `429/5xx/超时`；达阈值 `OPEN`（冷却 30s）→ `HALF_OPEN` 仅放行**一个**探测请求（用 Lua 抢占探测名额，防多实例同时探测）→ 成功 `CLOSED`，失败重新 `OPEN`。
+- **首包前故障转移**：关键实现点——**网关必须先与上游建立连接并读取到首个 chunk，才向客户端返回 200 与 SSE 响应头**；此前任何失败仍可返回/切换渠道。首包之后中途断流则**不再重试**，安全结束流并按已生成内容结算。
+- 重试有次数上限与总超时预算，防止重试风暴；`4xx`（非 429）视为客户端错误，不重试、不计入熔断。
+
+### 6.5 可观测与日志流水线 (`workers/log_batch_writer`)
+
+- 每次调用记录：`ttft_ms`、`total_latency_ms`、渠道、`fallback_count`、Token（`usage_source`）、费用、状态码、`request_id`。
+- **日志经 `stream:request_logs` 传递**（而非进程内内存队列，避免网关崩溃/多进程丢失与不一致），Worker 按“满 200 条或 1s”`Bulk Insert`。日志属于**允许少量丢失的尽力而为数据**，不影响账务正确性（账务走独立的 `stream:billing_ledger`）。
+- **运维可观测（v1.1 新增）**：`/metrics` 暴露 Prometheus 指标（请求数、延迟直方图、TTFT、限流拒绝数、熔断状态、Stream 积压长度、对账偏差）；`/healthz`（存活）与 `/readyz`（依赖 MySQL/Redis 可用）。
+
+### 6.6 控制面 (`api/admin`)
+
+- **管理员鉴权（v1.1 新增，v1.0 遗漏）**：`/admin/*` 使用独立的管理员 Token（环境变量/初始化脚本写入，哈希存储），与租户 API Key 完全隔离；写操作记录操作审计日志。⚠️ 见决策 D3。
+- 能力：租户开户与充值、Key 签发/限额/吊销、渠道与模型映射、定价配置、账单流水（`WHERE id < last_id ORDER BY id DESC LIMIT n` **游标分页**）与按模型/按天聚合报表。
+
+### 6.7 Mock 上游 (`mock_upstream`)
+
+可配置：首字延迟分布、吐字速率、固定/随机输出长度、按概率注入 `429/500/超时/中途断流`、返回/不返回 `usage`。它既是压测沙箱，也是故障转移、熔断、断连结算等 e2e 测试的确定性依赖。
+
+---
+
+## 7. 存储层设计
+
+### 7.1 MySQL 8.0 表（共 6 张）
+
+| 表名 | 职责 | 关键字段 | 索引与并发设计 |
+| :--- | :--- | :--- | :--- |
+| `tenants` | 租户与资金账户 | `id`, `name`, `balance_micros`, `total_recharged_micros`, `status`, `updated_at` | 余额变更仅用**原子增量 SQL**；`version` 仅用于管理端并发修改租户资料 |
+| `api_keys` | 密钥与限流策略 | `id`, `tenant_id`, `key_prefix`, `key_hash` CHAR(64), `rpm_limit`, `tpm_limit`, `expires_at`, `is_active` | `UNIQUE uk_key_hash`；`idx_tenant_id`。租户级并发上限放 `tenants.concurrency_limit` |
+| `upstream_channels` | 渠道与路由 | `id`, `name`, `provider_type`, `base_url`, `api_key_enc`, `priority`, `weight`, `is_enabled`, `timeout_ms` | 读多写少 |
+| `channel_models` | 渠道↔模型映射 | `channel_id`, `logical_model`, `upstream_model` | `UNIQUE (channel_id, logical_model)`；取代 v1.0 的 JSON 字段，便于查询与索引 |
+| `model_pricings` | 计费单价 | `model_name`, `input_micros_per_1m`, `output_micros_per_1m`, `default_max_tokens` | `UNIQUE uk_model_name` |
+| `quota_ledgers` | 资金流水 | `id`, `request_id`, `tenant_id`, `change_type` (`RECHARGE`/`CONSUME`/`ADJUST`), `amount_micros`, `balance_after_micros`, `created_at` | `UNIQUE uk_request_id`（异步消费幂等）；`idx_tenant_id_id (tenant_id, id DESC)`。**v1.0 的 REFUND 类型移除**：结算是净额，退差价不产生单独流水 |
+| `request_logs` | 请求审计 | `id`, `request_id`, `tenant_id`, `api_key_id`, `model`, `channel_id`, `prompt_tokens`, `completion_tokens`, `usage_source`, `cost_micros`, `ttft_ms`, `latency_ms`, `is_stream`, `fallback_count`, `status_code`, `created_at` | `idx_tenant_created (tenant_id, created_at DESC)`；数据量大时按月分区（可选） |
+
+> 说明：实际为 7 张表（含 `channel_models`），v1.0 中“5 张/6 张”的口径混乱已修正。
+
+### 7.2 Redis 7 Key 规范
+
+> **单节点约束（⚠️ 决策 D2）**：Lua 脚本同时操作 `balance` / `reservation` / `inflight_zset` / Stream 多个 Key，在 Redis Cluster 下会跨槽失败。v1 按**单节点 Redis**设计；若要支持 Cluster，需统一 hash tag（如 `{tenant_id}`）并重构 Key 设计。
+
+| Key | 类型 | TTL | 用途 |
+| :--- | :--- | :--- | :--- |
+| `auth:apikey:{key_hash}` | String(JSON) | 30m+抖动；空值 60s | 鉴权二级缓存 |
+| `rl:rpm:{key_id}` | ZSET | 窗口长度+余量 | RPM 滑动窗口 |
+| `rl:tpm:{key_id}` | Hash | 3600s | TPM 令牌桶 |
+| `conc:tenant:{tenant_id}` | ZSET | 随续租 | 并发活跃流租约 |
+| `quota:balance:{tenant_id}` | String(Int) | 无 | 实时可用额度（可由 MySQL 重建） |
+| `quota:reservation:{req_id}` | Hash | 600s（>最长请求时长） | 预冻结凭证 |
+| `quota:inflight_zset` | ZSET | 常驻 | 在途预占超时索引，供回收扫描 |
+| `cb:channel:{channel_id}` | Hash | 300s | 熔断状态 |
+| `stream:billing_ledger` | Stream | **不使用 `MAXLEN` 近似裁剪**（会丢未消费账单）；仅在确认已落库后 `XTRIM MINID`，并监控积压 | 账单可靠队列 |
+| `stream:request_logs` | Stream | `MAXLEN ~ 100000`（允许丢旧日志） | 日志缓冲 |
+| `stream:billing_dlq` | Stream | 常驻 | 账单死信队列 |
+| `channel:cache_invalidate` | Pub/Sub | — | L1 缓存失效广播 |
+
+---
+
+## 8. 技术选型与工程约定
+
+| 类别 | 选型 | 理由 |
+| :--- | :--- | :--- |
+| Web | `FastAPI` + `Uvicorn` | asyncio 原生，适合大量长连接 SSE |
+| 上游客户端 | `httpx.AsyncClient` | 流式读取 + 连接池复用 |
+| MySQL | `MySQL 8.0` + `SQLAlchemy 2.0 Async` + `asyncmy`（备选 `aiomysql`） | 全异步；Alembic 迁移 |
+| Redis | `Redis 7` + `redis.asyncio` | Lua 原子、Stream、Pub/Sub |
+| 计量 | `tiktoken` | 本地估算与兜底（非 OpenAI 模型为近似值） |
+| 指标 | `prometheus-client` | `/metrics` |
+| 测试 | `pytest` + `pytest-asyncio` + `testcontainers`（或 docker compose 起依赖）+ `fakeredis` 仅限不含 Lua 的纯逻辑单测 | **Lua/Stream 行为必须用真 Redis 集成测试**，fakeredis 不可信 |
+| 压测 | `Locust` | QPS/P99 报告 |
+| 质量 | `ruff` + `mypy` + `pre-commit` | 统一风格 |
+| 版本 / 依赖 | Python 3.12 + `uv`（决策 D1 ✅） | 现代 asyncio（`TaskGroup`、`asyncio.timeout`）；`uv.lock` 锁定依赖 |
+
+**工程约定**：全链路 `request_id`；所有金额为整数微元；时间统一 UTC；配置只来自环境变量；密钥永不入日志；Lua 脚本入库为独立 `.lua` 文件并有对应集成测试。
+
+---
+
+## 9. 里程碑、验收标准与测试策略
+
+| 阶段 | 交付 | 补全知识点 | 验收标准 |
+| :--- | :--- | :--- | :--- |
+| **M0：规格冻结与工程脚手架** | 本文档定稿、git 初始化、`pyproject`、`docker-compose`（MySQL+Redis）、CI 骨架、lint/test 流水线 | Docker Compose、Python 打包 | `docker compose up` 后依赖健康；`pytest` 空跑通过 |
+| **M1：存储建模与控制面** | 7 张表迁移、仓储层、管理员鉴权、租户/充值/Key/渠道/定价 CRUD | FastAPI 依赖注入、SQLAlchemy 异步、连接池 | Swagger 可开户→充值→发 Key；充值幂等有单测 |
+| **M2：Mock 上游 + SSE 反向代理** | Mock LLM、`/v1/chat/completions` 同步+流式透传、TTFT 统计、`X-Request-ID` | SSE 协议、StreamingResponse、取消语义 | 官方 OpenAI SDK 流式/非流式均可对话；断连时上游连接被及时关闭 |
+| **M3：鉴权缓存 + 限流** | L1/L2 鉴权（防穿透/击穿/Pub/Sub 失效）、`rate_limit.lua` | Cache-Aside、Lua、ZSET/令牌桶 | 吊销 Key 后 ≤5s 全实例拦截；并发/RPM/TPM 超限精准 429；进程强杀后并发槽 ≤120s 自愈 |
+| **M4：预冻结计费 + 异步账务** | 预冻结/结算/回收 Lua、`billing_consumer`、`reconciler`、游标分页 | Stream 消费者组/ACK/XAUTOCLAIM、事务幂等 | 余额仅够 1 次调用时并发 50 流式请求：**仅 1 个成功、余额恒 ≥0、1.3 不变式成立**；断连/取消/上游异常三类结算单测通过；kill Worker 后消息不丢不重 |
+| **M5：路由熔断 + 日志流水线** | 加权路由、三态熔断、首包前重试、日志攒批、`/metrics` | 熔断状态机、批写削峰 | 注入主渠道 500：请求无感切备用、主渠道自动熔断并恢复 |
+| **M6：压测与交付** | Locust 压测、慢 SQL `EXPLAIN` 调优、README、架构图、压测报告 | 压测指标解读、调优 | 产出真实实测报告（QPS/P99/限流准确率/零超扣证明），**不预设数字** |
+| **M7（可选）** | 将你的 RAG-MCP 项目 LLM Provider 指向 FluxGate 做联调演示 | — | 两个项目形成“上下游闭环”的演示脚本 |
+
+**测试分层**：`unit`（计费取整、熔断状态机、路由算法）→ `integration`（真 Redis 的 Lua 原子性与并发、真 MySQL 的事务幂等）→ `e2e`（Mock 上游 + 断连/故障转移/超扣场景）。**并发正确性类测试**（超扣、幂等、重复消费）为合并门禁。
+
+---
+
+## 10. 审计修订记录（v1.0 → v1.1）
+
+| # | 级别 | v1.0 的问题 | v1.1 处理 |
+| :-- | :-- | :--- | :--- |
+| 1 | 🔴 严重 | **限流+预冻结“单个 Lua”与 Key 分散，Cluster 下跨槽失败**；文档未声明部署约束 | 拆成独立 Lua；明确 v1 为单节点 Redis（决策 D2） |
+| 2 | 🔴 严重 | 余额真相源与 Redis 宕机/驱逐的恢复路径缺失，Redis 与 MySQL 关系不清 | 新增 1.3 一致性模型与不变式；懒加载带锁；AOF；对账以 MySQL 为准 |
+| 3 | 🔴 严重 | `finally` 在客户端断连被 cancel 时可能被打断，结算丢失 | 结算用 `asyncio.shield`/后台 Task，并强制三类场景单测 |
+| 4 | 🔴 严重 | “首包前重试”未说明实现前提：SSE 响应头一旦发出就无法再切换渠道 | 明确“先拿到上游首个 chunk 再返回 200” |
+| 5 | 🔴 严重 | **`/admin/*` 无鉴权设计** | 新增独立管理员鉴权与操作审计 |
+| 6 | 🟠 重要 | `stream:billing_ledger` 用 `MAXLEN ~` 近似裁剪，会丢未消费账单 | 账单流不做近似裁剪，落库确认后 `XTRIM MINID`；日志流才允许 MAXLEN |
+| 7 | 🟠 重要 | 并发租约写“动态续期”但无机制，长流会被误判过期 | 明确 30s 续租、120s TTL |
+| 8 | 🟠 重要 | TPM 仅按预估扣减，结算后不回补，限流失真 | 结算时按实际用量回补 |
+| 9 | 🟠 重要 | Pub/Sub 缓存失效可能丢消息，却被描述为强一致 | 明确 at-most-once，L1 的 5s TTL 为兜底上界 |
+| 10 | 🟠 重要 | 日志既写“Stream/List”又写“内存缓冲”，自相矛盾，且内存缓冲会丢日志 | 统一走 `stream:request_logs`，账务与日志分流 |
+| 11 | 🟠 重要 | Billing Consumer 缺 Pending 接管（XAUTOCLAIM）、死信、Reaper 单实例保证 | 补充；Reaper 用分布式锁 |
+| 12 | 🟠 重要 | 僵尸预占的回收策略未定义（全退/全扣） | 默认全额退款，列为决策 D5 |
+| 13 | 🟡 一般 | 表数量口径混乱（“5 张/6 张”）；`supported_models` 用 JSON 不利于查询 | 拆出 `channel_models`，共 7 张 |
+| 14 | 🟡 一般 | 账本类型 `CHARGE` 语义与“充值”混淆，`REFUND` 与净额结算冲突 | 改为 `RECHARGE/CONSUME/ADJUST` |
+| 15 | 🟡 一般 | 单价“每千 Token”在低价模型上取整损失；取整规则未定义 | 改为“每百万 Token”，统一 ceil |
+| 16 | 🟡 一般 | `tenants.version` 乐观锁与 Consumer 实际更新方式混淆 | 余额只用原子增量 SQL，`version` 仅管理端使用 |
+| 17 | 🟡 一般 | RPM 同时写成 String 与 ZSET；限流维度（Key/租户）混用 | 统一 ZSET 滑动窗口；明确 RPM/TPM 按 Key、并发/额度按租户 |
+| 18 | 🟡 一般 | tiktoken 被当作通用精确计量 | 标注为近似，记录 `usage_source`，估算值受 `max_freeze` 封顶 |
+| 19 | 🟡 一般 | 缺 `/healthz`、`/metrics`、结构化日志、优雅停机、渠道密钥加密 | 补充 |
+| 20 | 🟡 一般 | 缺范围边界、测试门禁、`fakeredis` 无法验证 Lua 的风险、简历数字承诺 | 新增第 2 章、第 9 章测试策略；压测报告不预设数字 |
+| 21 | 🟡 一般 | 缺少面向多 Agent 并行开发的接口契约与分工规范 | 新增第 11 章 |
+
+---
+
+## 11. 多 Agent 协作与交付规范
+
+**角色**：统筹者（Claude Sonnet 5.5，仅负责规划/监督/验收，**不直接写业务代码**）+ 子 Agent（实现/测试/评审）。可用子 Agent 模型：`Gemini 4 Carbon`、`Orchestrator (Carbon)`、`GPT-6.2 Sol`、`GPT-6.2 Astra`。
+
+**工作流**：
+1. 统筹者将里程碑拆成**边界清晰、可独立验收**的任务卡（目标 / 输入契约 / 输出文件 / 验收命令 / 禁止改动范围）。
+2. 子 Agent 实现并**自行跑测试**，提交变更摘要与测试输出。
+3. **交叉评审**：实现者与评审者使用不同模型；涉及并发/资金/Lua 的任务必须有独立的**对抗性测试**（专门试图打破不变式）。
+4. 统筹者只基于**可复现的测试证据**验收，不接受“应该可以”。
+5. 每个里程碑结束向负责人汇报并**等待确认后再进入下一里程碑**。
+
+**并行与冲突控制**：模块按 [第 5 章目录](#5-项目目录结构设计) 划分文件所有权；跨模块只通过本文档第 6、7 章定义的**接口契约**（Lua 脚本入参/返回、Key 规范、表结构）交互；契约变更必须先改本文档。并行写代码的 Agent 使用独立 worktree/分支（需先 `git init`，⚠️ 决策 D6）。
+
+**完成定义（DoD）**：代码 + 迁移（如需）+ 单元/集成测试通过 + `ruff`/`mypy` 通过 + 文档同步 + 里程碑验收标准逐条有证据。
+
+---
+
+## 12. 待决策事项
+
+以下决策已由项目负责人于 2026-11-27 确认（✅ = 已拍板）：
+
+| 编号 | 事项 | 决议 |
+| :-- | :--- | :--- |
+| D1 ✅ | Python 版本与依赖管理 | 使用 **`uv`** 管理，固定 **Python 3.12**（项目内 `.venv`，不影响本机现有环境）；若 `uv` 不可用，退而在 `H:\Anaconda\envs` 下创建 3.12 环境 |
+| D2 ✅ | Redis 部署形态 | **v1 单实例 Redis**，Lua 一次操作多个 Key。日后若迁移 Cluster，需逐一检查脚本与 Key 命名，确保同一次调用涉及的 Key 落在同一哈希槽（hash tag）；此项仅作设计讨论点 |
+| D3 ✅ | 管理端鉴权 | **独立管理员 Token**：首次部署由环境变量初始化，数据库仅存其哈希；所有 `/admin/*` 统一经中间件鉴权，与租户 API Key 分开验证。后续需要多人管理/权限时，新增管理员登录与角色检查，将中间件切换为 JWT 验证，调用方完成切换后停用旧 Token |
+| D4 ✅ | 开发/测试环境 | **Docker Compose**（本机已有 Docker 29 / Compose v5）起 MySQL + Redis |
+| D5 ✅ | 僵尸预占回收策略 | **全额退款**（宁可少收不多收），并记录告警指标 |
+| D6 ✅ | 版本管理与并行开发 | `git init`；子 Agent 并行写代码各用独立 worktree/分支，统筹者负责合并与验收；过程推送 GitHub（`H:\Git` 为本机 Git 目录；推送时如需登录/远程仓库地址再向负责人索取） |
+| D7 ✅ | 项目命名 | 沿用 **FluxGate**（未提出异议） |
+| D8 ✅ | 可选 M7（与 RAG-MCP 联调） | 纳入，作为最后一个里程碑 |
+| D9 ✅ | 子 Agent 分工（负责人 GPT 额度有限，由统筹者自主调度） | **Claude Sonnet 5.5（子 Agent）**：并发/资金/Lua 等高风险核心实现；**GPT-6.2 Astra**：测试与对抗性验证（低/中推理强度，节省额度）；**Gemini 4 Carbon**：CRUD/控制面/脚手架；**Orchestrator (Carbon)**：跨模块评审；**GPT-6.2 Sol**：仅在 Sonnet 与 Orchestrator 无法解决的疑难/资金一致性终审时少量调用 |
+| D10 ✅ | 推进节奏 | **每个里程碑结束向负责人汇报（含测试证据），确认后再进入下一个** |
+
+---
+
+## 13. 面试高频考点映射
+
+1. **缓存与 MySQL 一致性（含本地二级缓存）**：Cache-Aside（先更库再删缓存）+ Pub/Sub 广播清 L1，并讲清 Pub/Sub 丢消息时 5s TTL 是兜底上界。
+2. **高并发防超扣 / 流式未知用量如何计费**：微元整数 + Lua 原子预冻结 + shield 保护的幂等结算 + Stream 异步落库 + 唯一键幂等 + 僵尸预占对账；并能背出第 1.3 节不变式。
+3. **为什么用 Lua 而非 WATCH/分布式锁**：热点账户下 WATCH 重试率高、分布式锁多 RTT；Lua 单次 RTT 原子完成；**并能说出其局限——Cluster 跨槽**。
+4. **客户端中途断开会怎样**：生成器被 cancel → 关闭上游连接 → shield 保护的结算 → tiktoken 兜底（并承认其近似性）→ 释放并发租约。
+5. **日志如何不拖垮主链路**：账务流与日志流分离；日志尽力而为、批写；查询侧联合索引 + 游标分页。
+6. **（新增）Redis 宕机了账怎么办**：MySQL 为真相源、AOF everysec、对账修复 Redis、已知最多丢 ~1s 事件的权衡。
+7. **（新增）长流式连接下并发名额如何不泄漏**：ZSET 租约 + 续租 + 过期自愈，对比 `INCR/DECR` 的泄漏问题。
