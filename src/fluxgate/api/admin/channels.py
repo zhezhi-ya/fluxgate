@@ -12,6 +12,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Body, Path, Query, status
 
+from fluxgate.api.admin.auth import AdminAPIRoute
 from fluxgate.api.admin.schemas.channels import (
     MAX_CHANNEL_MODELS_BATCH,
     ChannelCreateRequest,
@@ -28,7 +29,7 @@ from fluxgate.storage.mysql.models import UpstreamChannel
 from fluxgate.storage.mysql.repositories.base import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT
 from fluxgate.storage.mysql.repositories.channels import ChannelModelMapping, ChannelRepository
 
-router = APIRouter(tags=["admin-channels"])
+router = APIRouter(tags=["admin-channels"], route_class=AdminAPIRoute)
 
 
 def _to_channel_response(channel: UpstreamChannel) -> ChannelResponse:

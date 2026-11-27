@@ -72,6 +72,9 @@ def _ensure_migrated_head() -> None:
     _MIGRATED_ONCE = True
 
 
+_ADMIN_TOKEN = "crud-it-admin-token-0123456789"
+
+
 def _build_subrouter_test_app(
     *,
     engine: AsyncEngine,
@@ -102,6 +105,7 @@ async def integration_ctx(
     fernet_key = Fernet.generate_key().decode("ascii")
     monkeypatch.setenv("APP_ENV", "test")
     monkeypatch.setenv("FERNET_KEY", fernet_key)
+    monkeypatch.setenv("ADMIN_BOOTSTRAP_TOKEN", _ADMIN_TOKEN)
     get_settings.cache_clear()
 
     _ensure_migrated_head()
@@ -134,6 +138,7 @@ async def integration_ctx(
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://testserver",
+            headers={"Authorization": f"Bearer {_ADMIN_TOKEN}"},
         ) as ac:
             yield ac, app, session_factory, redis_client, fernet_key
     finally:

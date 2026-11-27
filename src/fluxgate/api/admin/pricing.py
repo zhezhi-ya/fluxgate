@@ -10,6 +10,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Path, Query
 
+from fluxgate.api.admin.auth import AdminAPIRoute
 from fluxgate.api.admin.schemas.pricing import (
     PricingListResponse,
     PricingResponse,
@@ -21,7 +22,7 @@ from fluxgate.errors import NotFoundError
 from fluxgate.storage.mysql.repositories.base import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT
 from fluxgate.storage.mysql.repositories.pricings import PricingRepository
 
-router = APIRouter(tags=["admin-pricing"])
+router = APIRouter(tags=["admin-pricing"], route_class=AdminAPIRoute)
 
 
 @router.put(

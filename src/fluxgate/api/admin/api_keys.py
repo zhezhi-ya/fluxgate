@@ -20,6 +20,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Path, Query, Request, status
 
+from fluxgate.api.admin.auth import AdminAPIRoute
 from fluxgate.api.admin.schemas.api_keys import (
     ApiKeyCreatedResponse,
     ApiKeyCreateRequest,
@@ -38,7 +39,7 @@ logger = logging.getLogger(__name__)
 AUTH_APIKEY_CACHE_KEY_PREFIX = "auth:apikey:"
 CACHE_INVALIDATE_CHANNEL = "channel:cache_invalidate"
 
-router = APIRouter(tags=["admin-api-keys"])
+router = APIRouter(tags=["admin-api-keys"], route_class=AdminAPIRoute)
 
 
 def build_apikey_cache_key(key_hash: str) -> str:
