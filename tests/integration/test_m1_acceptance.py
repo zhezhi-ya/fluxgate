@@ -1,9 +1,7 @@
 """M1 验收：经真实管理员鉴权，走完 开户→充值→发 Key→建渠道/映射→定价（真实 MySQL+Redis）。"""
 
 import asyncio
-import subprocess
-import sys
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 
 import httpx
 import pytest
@@ -22,24 +20,7 @@ FERNET_KEY = Fernet.generate_key().decode()
 UPSTREAM_SECRET = "sk-upstream-super-secret-1234"
 
 
-def _alembic(*args: str) -> None:
-    result = subprocess.run(
-        [sys.executable, "-m", "alembic", *args], capture_output=True, text=True, check=False
-    )
-    if result.returncode != 0:
-        raise AssertionError(f"alembic {args} failed:\n{result.stdout}\n{result.stderr}")
-
-
-@pytest.fixture(scope="module")
-def _schema() -> Iterator[None]:
-    _alembic("downgrade", "base")
-    _alembic("upgrade", "head")
-    try:
-        yield
-    finally:
-        _alembic("downgrade", "base")
-
-
+# 迁移到 head 与用例间清表由 tests/conftest.py 的 ``_schema`` / ``_clean_integration_state`` 负责。
 @pytest.fixture
 async def app(monkeypatch: pytest.MonkeyPatch, _schema: None) -> AsyncIterator[FastAPI]:
     monkeypatch.setenv("ADMIN_BOOTSTRAP_TOKEN", ADMIN_TOKEN)
@@ -142,7 +123,12 @@ async def test_open_tenant_recharge_issue_key_flow(
     assert listing.status_code == 200
     assert raw not in listing.text
     async with app.state.mysql_engine.connect() as conn:
-        rows = (await conn.execute(text("SELECT key_prefix, key_hash FROM api_keys"))).all()
+        rows = (
+            await conn.execute(
+                text("SELECT key_prefix, key_hash FROM api_keys WHERE tenant_id = :tid"),
+                {"tid": tid},
+            )
+        ).all()
     assert len(rows) == 1
     assert rows[0][0] == raw[:8]
     assert raw not in rows[0][1] and len(rows[0][1]) == 64
@@ -195,8 +181,17 @@ async def test_channel_and_pricing_flow_never_leaks_secrets(
     assert UPSTREAM_SECRET not in got.text
     assert (await admin.get("/admin/channels")).status_code == 200
     async with app.state.mysql_engine.connect() as conn:
-        enc = (await conn.execute(text("SELECT api_key_enc FROM upstream_channels"))).scalar()
-        mapped = (await conn.execute(text("SELECT logical_model FROM channel_models"))).all()
+        enc = (
+            await conn.execute(
+                text("SELECT api_key_enc FROM upstream_channels WHERE id = :cid"), {"cid": cid}
+            )
+        ).scalar()
+        mapped = (
+            await conn.execute(
+                text("SELECT logical_model FROM channel_models WHERE channel_id = :cid"),
+                {"cid": cid},
+            )
+        ).all()
     assert enc and UPSTREAM_SECRET not in enc
     assert Fernet(FERNET_KEY.encode()).decrypt(enc.encode()).decode() == UPSTREAM_SECRET
     assert [r[0] for r in mapped] == ["gpt-x"]

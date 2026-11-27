@@ -6,9 +6,7 @@
 
 import asyncio
 import logging
-import subprocess
-import sys
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -33,27 +31,8 @@ AUTH = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
 
 
 # --------------------------------------------------------------------------- fixtures
-def _alembic(*args: str) -> None:
-    result = subprocess.run(
-        [sys.executable, "-m", "alembic", *args],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        raise AssertionError(f"alembic {args} failed:\n{result.stdout}\n{result.stderr}")
-
-
-@pytest.fixture(scope="module")
-def _schema() -> Iterator[None]:
-    _alembic("downgrade", "base")
-    _alembic("upgrade", "head")
-    try:
-        yield
-    finally:
-        _alembic("downgrade", "base")
-
-
+# 数据库迁移到 head 由 tests/conftest.py 的会话级 ``_schema`` 负责；用例间清理由
+# ``_clean_integration_state`` 自动完成，这里不再 downgrade。
 @pytest.fixture
 async def app(monkeypatch: pytest.MonkeyPatch, _schema: None) -> AsyncIterator[FastAPI]:
     monkeypatch.setenv("ADMIN_BOOTSTRAP_TOKEN", ADMIN_TOKEN)

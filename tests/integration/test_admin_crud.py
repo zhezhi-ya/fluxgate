@@ -1,16 +1,12 @@
 """M1 任务 3 控制面（API Key / 渠道 / 定价 CRUD）真实 MySQL 8.0 + Redis 7 集成测试。
 
-测试装配说明：
-- 管理员鉴权由并行任务 2 实现，当前 worktree 尚无 ``api/admin/auth.py``。
-- 按任务规范，本测试自建 FastAPI 应用，挂载 ``TraceMiddleware``、``UnhandledErrorMiddleware``
-  与 ``register_exception_handlers``，并将 ``api_keys``、``channels``、``pricing`` 三个子路由
-  直接以 ``prefix="/admin"`` 注入测试应用（不经过 ``api/admin/__init__.py`` 聚合器）。
+装配说明：
+- 复用生产装配 ``create_app()``（经 ``api/admin`` 聚合器 + 管理员鉴权 + ``AdminAuditMiddleware``），
+  不再自建裸 FastAPI。迁移到 head、用例间清表由 ``tests/conftest.py`` 统一负责。
 """
 
 import json
 import logging
-import subprocess
-import sys
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -22,23 +18,16 @@ from fastapi import FastAPI
 from redis.asyncio import Redis
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from fluxgate.api.admin.api_keys import (
     CACHE_INVALIDATE_CHANNEL,
     build_apikey_cache_key,
 )
-from fluxgate.api.admin.api_keys import router as api_keys_router
-from fluxgate.api.admin.channels import router as channels_router
-from fluxgate.api.admin.pricing import router as pricing_router
-from fluxgate.api.middlewares import (
-    TraceMiddleware,
-    UnhandledErrorMiddleware,
-    register_exception_handlers,
-)
 from fluxgate.config import get_settings
 from fluxgate.core.auth.key_hasher import hash_api_key
 from fluxgate.core.crypto import decrypt_secret, mask_secret
+from fluxgate.main import create_app
 from fluxgate.storage.mysql.models import (
     ChannelModel,
     ModelPricing,
@@ -49,101 +38,50 @@ from fluxgate.storage.mysql.repositories.channels import (
     ChannelModelMapping,
     ChannelRepository,
 )
-from fluxgate.storage.mysql.session import close_mysql, create_mysql_engine, create_sessionmaker
-from fluxgate.storage.redis.client import close_redis, create_redis_client
 
 pytestmark = pytest.mark.integration
-
-_MIGRATED_ONCE = False
-
-
-def _ensure_migrated_head() -> None:
-    global _MIGRATED_ONCE
-    result = subprocess.run(
-        [sys.executable, "-m", "alembic", "upgrade", "head"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        raise AssertionError(
-            f"alembic upgrade head failed:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
-        )
-    _MIGRATED_ONCE = True
-
 
 _ADMIN_TOKEN = "crud-it-admin-token-0123456789"
 
 
-def _build_subrouter_test_app(
-    *,
-    engine: AsyncEngine,
-    session_factory: async_sessionmaker[AsyncSession],
-    redis_client: Any,
-) -> FastAPI:
-    """构建挂载业务中间件与三个管理子路由（无鉴权依赖）的测试 FastAPI 实例。"""
-    app = FastAPI(title="FluxGate-Task3-Integration")
-    register_exception_handlers(app)
-    app.add_middleware(UnhandledErrorMiddleware)
-    app.add_middleware(TraceMiddleware)
+def audit_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """提取 ``event=admin_audit`` 结构化审计日志记录。"""
+    return [r for r in caplog.records if getattr(r, "event", None) == "admin_audit"]
 
-    app.state.mysql_engine = engine
-    app.state.mysql_sessionmaker = session_factory
-    app.state.redis = redis_client
 
-    app.include_router(api_keys_router, prefix="/admin")
-    app.include_router(channels_router, prefix="/admin")
-    app.include_router(pricing_router, prefix="/admin")
-    return app
+def audit_tuples(caplog: pytest.LogCaptureFixture) -> list[tuple[str, str, int]]:
+    """审计记录压缩为 (method, path, status_code)，同时断言 5 个必需字段齐全。"""
+    result: list[tuple[str, str, int]] = []
+    for rec in audit_records(caplog):
+        fields = rec.__dict__
+        assert {"event", "method", "path", "tenant_id", "status_code", "request_id"} <= set(fields)
+        assert fields["request_id"]
+        result.append((fields["method"], fields["path"], fields["status_code"]))
+    return result
 
 
 @pytest.fixture
 async def integration_ctx(
     monkeypatch: pytest.MonkeyPatch,
+    _schema: None,
 ) -> AsyncIterator[tuple[httpx.AsyncClient, FastAPI, async_sessionmaker[AsyncSession], Redis, str]]:
-    """初始化真实 MySQL 表结构、Redis 客户端、合法 Fernet 主密钥与 HTTP 测试客户端。"""
+    """基于 ``create_app()`` 启动真实 lifespan（MySQL 池 + Redis），提供带管理员 Token 的客户端。"""
     fernet_key = Fernet.generate_key().decode("ascii")
     monkeypatch.setenv("APP_ENV", "test")
     monkeypatch.setenv("FERNET_KEY", fernet_key)
     monkeypatch.setenv("ADMIN_BOOTSTRAP_TOKEN", _ADMIN_TOKEN)
     get_settings.cache_clear()
 
-    _ensure_migrated_head()
-
-    settings = get_settings()
-    engine = create_mysql_engine(settings)
-    session_factory = create_sessionmaker(engine)
-    redis_client = create_redis_client(settings)
-
-    async with engine.begin() as conn:
-        for table_name in (
-            "request_logs",
-            "quota_ledgers",
-            "channel_models",
-            "upstream_channels",
-            "api_keys",
-            "model_pricings",
-            "tenants",
-        ):
-            await conn.execute(text(f"TRUNCATE TABLE {table_name}"))
-    await redis_client.flushdb()
-
-    app = _build_subrouter_test_app(
-        engine=engine,
-        session_factory=session_factory,
-        redis_client=redis_client,
-    )
-
+    app = create_app()
     try:
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app),
-            base_url="http://testserver",
-            headers={"Authorization": f"Bearer {_ADMIN_TOKEN}"},
-        ) as ac:
-            yield ac, app, session_factory, redis_client, fernet_key
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+                headers={"Authorization": f"Bearer {_ADMIN_TOKEN}"},
+            ) as ac:
+                yield ac, app, app.state.mysql_sessionmaker, app.state.redis, fernet_key
     finally:
-        await close_redis(redis_client)
-        await close_mysql(engine)
         get_settings.cache_clear()
 
 
@@ -312,6 +250,18 @@ async def test_api_key_lifecycle_db_no_plaintext_cursor_and_revoke_pubsub(
     # 日志中不得出现任何 API Key 明文
     for rk in extra_raw_keys:
         assert rk not in caplog.text
+
+    # 写操作经真实聚合器/中间件产生 admin_audit 结构化日志（签发 x3、PATCH、吊销 x2）
+    keys_path = f"/admin/tenants/{tenant_id}/api-keys"
+    assert audit_tuples(caplog) == [
+        ("POST", keys_path, 201),
+        ("POST", keys_path, 201),
+        ("POST", keys_path, 201),
+        ("PATCH", f"/admin/api-keys/{key_id}", 200),
+        ("POST", f"/admin/api-keys/{key_id}/revoke", 200),
+        ("POST", f"/admin/api-keys/{key_id}/revoke", 200),
+    ]
+    assert {r.__dict__["tenant_id"] for r in audit_records(caplog)[:3]} == {str(tenant_id)}
 
 
 async def test_api_key_revoke_succeeds_200_when_redis_raises(
@@ -482,15 +432,26 @@ async def test_channel_crud_fernet_encryption_masking_and_missing_key_503(
         total_channels = (await session.scalar(text("SELECT COUNT(*) FROM upstream_channels"))) or 0
         assert int(total_channels) == 1
 
+    assert audit_tuples(caplog) == [
+        ("POST", "/admin/channels", 201),
+        ("PATCH", f"/admin/channels/{channel_id}", 200),
+        ("PATCH", f"/admin/channels/{channel_id}", 200),
+        ("DELETE", f"/admin/channels/{channel_id}", 405),
+        ("POST", "/admin/channels", 503),
+    ]
+    assert unconfigured_secret not in caplog.text
+
 
 async def test_channel_models_replacement_atomicity_and_unique_constraint(
     integration_ctx: tuple[
         httpx.AsyncClient, FastAPI, async_sessionmaker[AsyncSession], Redis, str
     ],
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """验证渠道模型整体替换、唯一键 (channel_id, logical_model) 与中途失败时旧映射不丢。"""
     ac, _app, session_factory, _redis_client, _fernet_key = integration_ctx
+    caplog.set_level(logging.INFO)
 
     ch_resp = await ac.post(
         "/admin/channels",
@@ -614,6 +575,14 @@ async def test_channel_models_replacement_atomicity_and_unique_constraint(
             ("qwen-plus", "qwen-plus-latest"),
         ]
 
+    models_path = f"/admin/channels/{channel_id}/models"
+    assert audit_tuples(caplog) == [
+        ("POST", "/admin/channels", 201),
+        ("PUT", models_path, 200),
+        ("PUT", models_path, 200),
+        ("PUT", models_path, 500),
+    ]
+
 
 # ============================================================================
 # 3. 定价 Upsert（ON DUPLICATE KEY UPDATE）与游标分页查询测试
@@ -624,9 +593,11 @@ async def test_pricing_upsert_updates_same_row_and_cursor_pagination(
     integration_ctx: tuple[
         httpx.AsyncClient, FastAPI, async_sessionmaker[AsyncSession], Redis, str
     ],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """验证 PUT /pricings/{model_name} 连续 upsert 两次落在同一主键行且单价被更新，并验证分页。"""
     ac, _app, session_factory, _redis_client, _fernet_key = integration_ctx
+    caplog.set_level(logging.INFO)
 
     r1 = await ac.put(
         "/admin/pricings/gpt-4o",
@@ -695,6 +666,15 @@ async def test_pricing_upsert_updates_same_row_and_cursor_pagination(
     assert len(p2.json()["items"]) == 2
     assert p2.json()["has_more"] is False
     assert p2.json()["next_cursor"] is None
+
+    # 定价写操作（PUT x5）均产生审计日志；GET 不审计
+    assert audit_tuples(caplog) == [
+        ("PUT", "/admin/pricings/gpt-4o", 200),
+        ("PUT", "/admin/pricings/gpt-4o", 200),
+        ("PUT", "/admin/pricings/qwen-model-0", 200),
+        ("PUT", "/admin/pricings/qwen-model-1", 200),
+        ("PUT", "/admin/pricings/qwen-model-2", 200),
+    ]
 
 
 # ============================================================================
@@ -779,12 +759,12 @@ async def test_all_endpoints_404_and_422_branches(
                 "weight": 0,
             },
         ),
-        # PUT /channels/{id}/models: 请求体内 logical_model 重复（含大小写不敏感重复）
+        # PUT /channels/{id}/models: 请求体内 logical_model 重复（标识符大小写敏感，仅完全相同才算重复）
         await ac.put(
             f"/admin/channels/{channel_id}/models",
             json=[
                 {"logical_model": "gpt-4o", "upstream_model": "u1"},
-                {"logical_model": "GPT-4O", "upstream_model": "u2"},
+                {"logical_model": "gpt-4o", "upstream_model": "u2"},
             ],
         ),
         # Pricing: 非法 model_name 字符集、布尔值、浮点值、超范围 default_max_tokens

@@ -6,8 +6,6 @@
 3. ``quota_ledgers.request_id`` 重复插入触发数据库唯一键冲突（``IntegrityError``）。
 """
 
-import subprocess
-import sys
 from collections.abc import AsyncIterator
 from datetime import UTC
 
@@ -27,6 +25,7 @@ from fluxgate.storage.mysql.models import (
 )
 from fluxgate.storage.mysql.repositories.base import BaseRepository
 from fluxgate.storage.mysql.session import create_mysql_engine, create_sessionmaker
+from itest_support import run_alembic
 
 pytestmark = pytest.mark.integration
 
@@ -41,30 +40,16 @@ EXPECTED_TABLES: set[str] = {
 }
 
 
-def _run_alembic(*args: str) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(
-        [sys.executable, "-m", "alembic", *args],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        raise AssertionError(
-            f"alembic {' '.join(args)} failed (code={result.returncode}):\n"
-            f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
-        )
-    return result
-
-
 @pytest.fixture
 async def migrated_db() -> AsyncIterator[None]:
-    """确保用例在最新迁移结构下执行，并在结束后回退清理至 base。"""
-    _run_alembic("downgrade", "base")
-    _run_alembic("upgrade", "head")
+    """从空库重新迁移到 head 供迁移专项用例使用；结束后重建并保持在 head（不遗留脏数据）。"""
+    run_alembic("downgrade", "base")
+    run_alembic("upgrade", "head")
     try:
         yield
     finally:
-        _run_alembic("downgrade", "base")
+        run_alembic("downgrade", "base")
+        run_alembic("upgrade", "head")
 
 
 def _inspect_schema(sync_conn: Connection) -> dict[str, object]:
@@ -95,8 +80,8 @@ def _inspect_schema(sync_conn: Connection) -> dict[str, object]:
 
 async def test_alembic_upgrade_inspect_7_tables_indexes_and_downgrade() -> None:
     """完整验证 alembic upgrade head → 7 张表与索引/唯一键/字符集 → downgrade base。"""
-    _run_alembic("downgrade", "base")
-    _run_alembic("upgrade", "head")
+    run_alembic("downgrade", "base")
+    run_alembic("upgrade", "head")
 
     engine = create_mysql_engine(get_settings())
     try:
@@ -178,12 +163,14 @@ async def test_alembic_upgrade_inspect_7_tables_indexes_and_downgrade() -> None:
                 assert str(tbl_collation).startswith("utf8mb4"), f"{tbl_name}: {tbl_collation}"
 
         # 执行 downgrade base 并确认 7 张业务表已全部移除
-        _run_alembic("downgrade", "base")
+        run_alembic("downgrade", "base")
         async with engine.connect() as conn:
             remaining = await conn.run_sync(lambda sc: set(sa_inspect(sc).get_table_names()))
             assert EXPECTED_TABLES.isdisjoint(remaining)
     finally:
         await engine.dispose()
+        # 专项迁移测试结束后必须恢复到 head，避免后续业务用例/开发库缺表
+        run_alembic("upgrade", "head")
 
 
 async def test_readyz_200_with_live_lifespan() -> None:

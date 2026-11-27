@@ -13,7 +13,6 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from test_admin_tenants_recharge import _balance, _create_tenant, _ledger_count, _recharge
 from test_m1_acceptance import ADMIN_TOKEN, UPSTREAM_SECRET
-from test_m1_acceptance import _schema as _schema
 from test_m1_acceptance import admin as admin
 from test_m1_acceptance import anon as anon
 from test_m1_acceptance import app as app
