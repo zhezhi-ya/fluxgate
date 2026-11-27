@@ -29,6 +29,8 @@ from fluxgate.errors import AuthenticationError
 
 logger = logging.getLogger(__name__)
 
+ADMIN_AUTHENTICATED_STATE_KEY = "admin_authenticated"
+
 _UNAUTHORIZED_MESSAGE = "Invalid or missing admin credentials"
 _WWW_AUTHENTICATE = {"WWW-Authenticate": "Bearer"}
 
@@ -84,7 +86,17 @@ async def require_admin(
     request: Request,
     _credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_openapi_bearer)] = None,
 ) -> None:
-    """FastAPI 依赖：要求合法的管理员 Bearer Token（由 /admin 聚合器统一附加）。"""
+    """FastAPI 依赖：要求合法的管理员 Bearer Token（由 /admin 聚合器统一附加）。
+
+    ``AdminAPIRoute`` 已在解析请求体前完成鉴权并标记 ``request.state.admin_authenticated``，
+    此处见标记直接放行，避免重复计算 SHA-256；无标记（非 ``AdminAPIRoute`` 路由）则照常鉴权。
+    标记只存在于服务端的 per-request state，客户端无法通过请求头伪造。
+
+    注意：``app.dependency_overrides[require_admin]`` **无法**绕过 ``AdminAPIRoute`` 的鉴权；
+    测试应通过设置 ``ADMIN_BOOTSTRAP_TOKEN`` 并携带 ``Authorization`` 头来通过鉴权。
+    """
+    if getattr(request.state, ADMIN_AUTHENTICATED_STATE_KEY, False) is True:
+        return
     authenticate_admin_request(request)
 
 
@@ -96,6 +108,7 @@ class AdminAPIRoute(APIRoute):
 
         async def admin_route_handler(request: Request) -> Response:
             authenticate_admin_request(request)
+            setattr(request.state, ADMIN_AUTHENTICATED_STATE_KEY, True)
             return await original_handler(request)
 
         return admin_route_handler
@@ -105,6 +118,7 @@ class AdminAPIRoute(APIRoute):
 router = APIRouter()
 
 __all__ = [
+    "ADMIN_AUTHENTICATED_STATE_KEY",
     "AdminAPIRoute",
     "authenticate_admin_request",
     "extract_bearer_token",

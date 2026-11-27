@@ -7,7 +7,7 @@ from fastapi import APIRouter, Header, Path, Query, Request, Response
 from redis.asyncio import Redis
 
 from fluxgate.api.admin.auth import AdminAPIRoute
-from fluxgate.api.admin.tenant_schemas import (
+from fluxgate.api.admin.schemas.tenants import (
     IDEMPOTENCY_KEY_PATTERN,
     MAX_IDEMPOTENCY_KEY_LEN,
     RechargeOut,

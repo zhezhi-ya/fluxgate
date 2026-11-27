@@ -1,0 +1,74 @@
+"""运维探针路由：``/healthz`` 存活探针与 ``/readyz`` 就绪探针（对应 DEV_SPEC 第 5、6.5 章）。
+
+M5 的 ``/metrics`` 也将放在本模块。
+"""
+
+import inspect
+import logging
+
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
+from redis.asyncio import Redis
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from fluxgate.errors import build_error_payload
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(tags=["ops"])
+
+
+@router.get("/healthz")
+async def healthz() -> dict[str, str]:
+    """存活探针端点（不依赖任何外部存储服务）。"""
+    return {"status": "ok"}
+
+
+@router.get("/readyz", response_model=None)
+async def readyz(request: Request) -> JSONResponse:
+    """就绪探针端点：检查 MySQL SELECT 1 与 Redis PING，任一失败返回 503。"""
+    mysql_ok = False
+    redis_ok = False
+
+    engine: object = getattr(request.app.state, "mysql_engine", None)
+    if isinstance(engine, AsyncEngine):
+        try:
+            async with engine.connect() as conn:
+                val = (await conn.execute(text("SELECT 1"))).scalar()
+                mysql_ok = val == 1
+        except Exception:
+            logger.warning("MySQL readiness check failed", exc_info=True)
+
+    redis_client: object = getattr(request.app.state, "redis", None)
+    if isinstance(redis_client, Redis):
+        try:
+            ping_res = redis_client.ping()
+            pong = await ping_res if inspect.isawaitable(ping_res) else bool(ping_res)
+            redis_ok = bool(pong)
+        except Exception:
+            logger.warning("Redis readiness check failed", exc_info=True)
+
+    checks = {
+        "mysql": "ok" if mysql_ok else "unavailable",
+        "redis": "ok" if redis_ok else "unavailable",
+    }
+    if mysql_ok and redis_ok:
+        return JSONResponse(status_code=200, content={"status": "ok", "checks": checks})
+
+    return JSONResponse(
+        status_code=503,
+        content={
+            **build_error_payload(
+                "Service dependencies are not ready",
+                error_type="service_unavailable",
+                code="dependency_unavailable",
+                param=None,
+            ),
+            "status": "unavailable",
+            "checks": checks,
+        },
+    )
+
+
+__all__ = ["router"]

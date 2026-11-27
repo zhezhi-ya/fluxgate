@@ -15,7 +15,7 @@
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Body, Path, Query, status
+from fastapi import APIRouter, Body, Query, status
 
 from fluxgate.api.admin.auth import AdminAPIRoute
 from fluxgate.api.admin.schemas.channels import (
@@ -27,7 +27,7 @@ from fluxgate.api.admin.schemas.channels import (
     ChannelResponse,
     ChannelUpdateRequest,
 )
-from fluxgate.api.deps import DbSessionDep
+from fluxgate.api.deps import CursorQuery, DbSessionDep, PositiveBigIntPath
 from fluxgate.core.crypto import (
     CryptoConfigurationError,
     CryptoDecryptionError,
@@ -104,7 +104,7 @@ async def create_channel(
 async def list_channels(
     session: DbSessionDep,
     limit: Annotated[int, Query(ge=1, le=MAX_PAGE_LIMIT)] = DEFAULT_PAGE_LIMIT,
-    cursor: Annotated[int | None, Query(ge=1)] = None,
+    cursor: CursorQuery = None,
 ) -> ChannelListResponse:
     """游标分页查询上游渠道列表。"""
     repo = ChannelRepository(session)
@@ -121,7 +121,7 @@ async def list_channels(
     response_model=ChannelResponse,
 )
 async def get_channel(
-    channel_id: Annotated[int, Path(ge=1)],
+    channel_id: PositiveBigIntPath,
     session: DbSessionDep,
 ) -> ChannelResponse:
     """按主键查询单个上游渠道详情。"""
@@ -137,7 +137,7 @@ async def get_channel(
     response_model=ChannelResponse,
 )
 async def update_channel(
-    channel_id: Annotated[int, Path(ge=1)],
+    channel_id: PositiveBigIntPath,
     payload: ChannelUpdateRequest,
     session: DbSessionDep,
 ) -> ChannelResponse:
@@ -180,7 +180,7 @@ async def update_channel(
     response_model=list[ChannelModelResponse],
 )
 async def replace_channel_models(
-    channel_id: Annotated[int, Path(ge=1)],
+    channel_id: PositiveBigIntPath,
     items: Annotated[list[ChannelModelItemRequest], Body(max_length=MAX_CHANNEL_MODELS_BATCH)],
     session: DbSessionDep,
 ) -> list[ChannelModelResponse]:

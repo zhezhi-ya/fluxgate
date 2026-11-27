@@ -25,7 +25,16 @@ _HTTP_STATUS_ERROR_MAP: dict[int, tuple[str, str]] = {
     413: ("invalid_request_error", "request_entity_too_large"),
     422: ("invalid_request_error", "validation_error"),
     429: ("rate_limit_error", "rate_limit_exceeded"),
+    502: ("upstream_error", "bad_gateway"),
     503: ("service_unavailable", "service_unavailable"),
+    504: ("upstream_timeout_error", "gateway_timeout"),
+}
+
+# 5xx 对外只暴露固定的脱敏文案（绝不透传框架/上游 detail）
+_SAFE_5XX_MESSAGES: dict[int, str] = {
+    502: "Bad gateway",
+    503: "Service temporarily unavailable",
+    504: "Gateway timeout",
 }
 
 
@@ -162,6 +171,22 @@ class ServiceUnavailableError(AppError):
     default_code = "service_unavailable"
 
 
+class BadGatewayError(AppError):
+    """上游返回非法协议/5xx 导致无法完成代理的异常（HTTP 502，面向 M2 反向代理）。"""
+
+    status_code = 502
+    default_error_type = "upstream_error"
+    default_code = "bad_gateway"
+
+
+class GatewayTimeoutError(AppError):
+    """上游在超时时间内未返回（如首包超时）的异常（HTTP 504，面向 M2 反向代理）。"""
+
+    status_code = 504
+    default_error_type = "upstream_timeout_error"
+    default_code = "gateway_timeout"
+
+
 def _extract_validation_error_info(exc: RequestValidationError) -> tuple[str, str | None]:
     """从 FastAPI RequestValidationError 提取简洁的错误描述与首个出错参数名。"""
     errors = exc.errors()
@@ -227,9 +252,7 @@ def register_exception_handlers(app: FastAPI) -> None:
                 status_code,
                 ("internal_error", "internal_error"),
             )
-            safe_message = (
-                "Service temporarily unavailable" if status_code == 503 else "Internal server error"
-            )
+            safe_message = _SAFE_5XX_MESSAGES.get(status_code, "Internal server error")
             return JSONResponse(
                 status_code=status_code,
                 content=build_error_payload(

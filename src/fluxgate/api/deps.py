@@ -15,7 +15,7 @@
 from collections.abc import AsyncGenerator
 from typing import Annotated
 
-from fastapi import Depends, Request
+from fastapi import Depends, Path, Query, Request
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -52,4 +52,19 @@ def get_redis(request: Request) -> Redis:
 DbSessionDep = Annotated[AsyncSession, Depends(get_db_session)]
 RedisDep = Annotated[Redis, Depends(get_redis)]
 
-__all__ = ["DbSessionDep", "RedisDep", "get_db_session", "get_redis"]
+# MySQL BIGINT 有符号上界：超界的路径 ID / cursor 一律 422，不穿透到数据库层
+MAX_BIGINT = 2**63 - 1
+PositiveBigIntPath = Annotated[int, Path(ge=1, le=MAX_BIGINT, description="主键 ID")]
+CursorQuery = Annotated[
+    int | None, Query(ge=1, le=MAX_BIGINT, description="上一页返回的 next_cursor")
+]
+
+__all__ = [
+    "MAX_BIGINT",
+    "CursorQuery",
+    "DbSessionDep",
+    "PositiveBigIntPath",
+    "RedisDep",
+    "get_db_session",
+    "get_redis",
+]

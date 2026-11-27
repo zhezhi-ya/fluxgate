@@ -1,15 +1,10 @@
-"""FastAPI 应用入口、连接池生命周期管理与运维探针（对应 DEV_SPEC 第 3、5、6.5 章）。"""
+"""FastAPI 应用入口与连接池生命周期管理（对应 DEV_SPEC 第 3、5 章；探针见 ``api/ops.py``）。"""
 
-import inspect
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
-from redis.asyncio import Redis
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine
+from fastapi import FastAPI
 
 from fluxgate.api.admin import router as admin_router
 from fluxgate.api.middlewares import (
@@ -19,8 +14,8 @@ from fluxgate.api.middlewares import (
     register_exception_handlers,
 )
 from fluxgate.api.middlewares.admin_audit import AdminAuditMiddleware
+from fluxgate.api.ops import router as ops_router
 from fluxgate.config import get_settings
-from fluxgate.errors import build_error_payload
 from fluxgate.logging import setup_logging
 from fluxgate.storage.mysql.session import close_mysql, init_mysql
 from fluxgate.storage.redis.client import close_redis, init_redis
@@ -73,56 +68,7 @@ def create_app() -> FastAPI:
     application.add_middleware(AdminAuditMiddleware)
     application.add_middleware(TraceMiddleware)
 
-    @application.get("/healthz", tags=["ops"])
-    async def healthz() -> dict[str, str]:
-        """存活探针端点（不依赖任何外部存储服务）。"""
-        return {"status": "ok"}
-
-    @application.get("/readyz", tags=["ops"], response_model=None)
-    async def readyz(request: Request) -> JSONResponse:
-        """就绪探针端点：检查 MySQL SELECT 1 与 Redis PING，任一失败返回 503。"""
-        mysql_ok = False
-        redis_ok = False
-
-        engine: object = getattr(request.app.state, "mysql_engine", None)
-        if isinstance(engine, AsyncEngine):
-            try:
-                async with engine.connect() as conn:
-                    val = (await conn.execute(text("SELECT 1"))).scalar()
-                    mysql_ok = val == 1
-            except Exception:
-                logger.warning("MySQL readiness check failed", exc_info=True)
-
-        redis_client: object = getattr(request.app.state, "redis", None)
-        if isinstance(redis_client, Redis):
-            try:
-                ping_res = redis_client.ping()
-                pong = await ping_res if inspect.isawaitable(ping_res) else bool(ping_res)
-                redis_ok = bool(pong)
-            except Exception:
-                logger.warning("Redis readiness check failed", exc_info=True)
-
-        checks = {
-            "mysql": "ok" if mysql_ok else "unavailable",
-            "redis": "ok" if redis_ok else "unavailable",
-        }
-        if mysql_ok and redis_ok:
-            return JSONResponse(status_code=200, content={"status": "ok", "checks": checks})
-
-        return JSONResponse(
-            status_code=503,
-            content={
-                **build_error_payload(
-                    "Service dependencies are not ready",
-                    error_type="service_unavailable",
-                    code="dependency_unavailable",
-                    param=None,
-                ),
-                "status": "unavailable",
-                "checks": checks,
-            },
-        )
-
+    application.include_router(ops_router)
     application.include_router(admin_router)
     return application
 

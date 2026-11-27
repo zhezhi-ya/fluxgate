@@ -14,7 +14,8 @@ from fluxgate.storage.mysql.models import Base
 config = context.config
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # disable_existing_loggers=False：进程内调用 Alembic API 时不得静默关闭已导入模块的 Logger
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 

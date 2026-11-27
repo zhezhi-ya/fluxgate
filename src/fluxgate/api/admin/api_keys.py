@@ -18,7 +18,7 @@ import json
 import logging
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Path, Query, Request, status
+from fastapi import APIRouter, Query, Request, status
 
 from fluxgate.api.admin.auth import AdminAPIRoute
 from fluxgate.api.admin.schemas.api_keys import (
@@ -28,7 +28,7 @@ from fluxgate.api.admin.schemas.api_keys import (
     ApiKeyResponse,
     ApiKeyUpdateRequest,
 )
-from fluxgate.api.deps import DbSessionDep, get_redis
+from fluxgate.api.deps import CursorQuery, DbSessionDep, PositiveBigIntPath, get_redis
 from fluxgate.core.auth.key_hasher import generate_api_key
 from fluxgate.errors import NotFoundError
 from fluxgate.storage.mysql.repositories.api_keys import ApiKeyRepository
@@ -131,7 +131,7 @@ async def _best_effort_invalidate_apikey_cache(
     status_code=status.HTTP_201_CREATED,
 )
 async def create_tenant_api_key(
-    tenant_id: Annotated[int, Path(ge=1)],
+    tenant_id: PositiveBigIntPath,
     payload: ApiKeyCreateRequest,
     session: DbSessionDep,
 ) -> ApiKeyCreatedResponse:
@@ -160,10 +160,10 @@ async def create_tenant_api_key(
     response_model=ApiKeyListResponse,
 )
 async def list_tenant_api_keys(
-    tenant_id: Annotated[int, Path(ge=1)],
+    tenant_id: PositiveBigIntPath,
     session: DbSessionDep,
     limit: Annotated[int, Query(ge=1, le=MAX_PAGE_LIMIT)] = DEFAULT_PAGE_LIMIT,
-    cursor: Annotated[int | None, Query(ge=1)] = None,
+    cursor: CursorQuery = None,
 ) -> ApiKeyListResponse:
     """游标分页查询指定租户的 API Key 列表（永不返回明文或哈希）。"""
     repo = ApiKeyRepository(session)
@@ -183,7 +183,7 @@ async def list_tenant_api_keys(
     response_model=ApiKeyResponse,
 )
 async def update_api_key(
-    key_id: Annotated[int, Path(ge=1)],
+    key_id: PositiveBigIntPath,
     payload: ApiKeyUpdateRequest,
     request: Request,
     session: DbSessionDep,
@@ -220,7 +220,7 @@ async def update_api_key(
     status_code=status.HTTP_200_OK,
 )
 async def revoke_api_key(
-    key_id: Annotated[int, Path(ge=1)],
+    key_id: PositiveBigIntPath,
     request: Request,
     session: DbSessionDep,
 ) -> ApiKeyResponse:

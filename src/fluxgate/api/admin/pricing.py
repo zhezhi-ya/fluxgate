@@ -18,7 +18,7 @@ from fluxgate.api.admin.schemas.pricing import (
     PricingUpsertRequest,
     validate_pricing_model_name,
 )
-from fluxgate.api.deps import DbSessionDep
+from fluxgate.api.deps import CursorQuery, DbSessionDep
 from fluxgate.errors import NotFoundError
 from fluxgate.storage.mysql.repositories.base import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT
 from fluxgate.storage.mysql.repositories.pricings import PricingRepository
@@ -57,7 +57,7 @@ async def upsert_pricing(
 async def list_pricings(
     session: DbSessionDep,
     limit: Annotated[int, Query(ge=1, le=MAX_PAGE_LIMIT)] = DEFAULT_PAGE_LIMIT,
-    cursor: Annotated[int | None, Query(ge=1)] = None,
+    cursor: CursorQuery = None,
 ) -> PricingListResponse:
     """游标分页查询全部模型计费单价配置。"""
     repo = PricingRepository(session)

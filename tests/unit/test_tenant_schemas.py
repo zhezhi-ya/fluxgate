@@ -5,7 +5,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from fluxgate.api.admin.tenant_schemas import (
+from fluxgate.api.admin.schemas.tenants import (
     IDEMPOTENCY_KEY_PATTERN,
     MAX_CONCURRENCY_LIMIT,
     MAX_RECHARGE_MICROS,
