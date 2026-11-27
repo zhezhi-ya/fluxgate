@@ -287,6 +287,37 @@ fluxgate/                              # 工作区根目录 (H:\Project\后端)
 - **管理员鉴权（v1.1 新增，v1.0 遗漏）**：`/admin/*` 使用独立的管理员 Token（环境变量/初始化脚本写入，哈希存储），与租户 API Key 完全隔离；写操作记录操作审计日志。⚠️ 见决策 D3。
 - 能力：租户开户与充值、Key 签发/限额/吊销、渠道与模型映射、定价配置、账单流水（`WHERE id < last_id ORDER BY id DESC LIMIT n` **游标分页**）与按模型/按天聚合报表。
 
+#### 6.6.1 M1 控制面接口契约（v1.2 新增，多 Agent 并行开发的唯一依据）
+
+**通用约定**
+- 路径前缀 `/admin`；所有端点必须经管理员鉴权依赖；错误一律为 OpenAI 兼容格式 `{"error":{"message","type","code","param"}}`，由 `errors.py` 的业务异常体系统一产出。
+- 金额字段统一为整数微元，名称以 `_micros` 结尾；时间统一 UTC ISO8601；列表接口使用游标分页（`?limit=&cursor=<last_id>`，返回 `next_cursor`）。
+- 表补充字段（相对 7.1）：所有表补 `created_at`（UTC，默认当前时间）；可变表补 `updated_at`；`api_keys` 补 `name VARCHAR(64)`。
+
+**管理员鉴权（对 D3 的落地澄清）**：请求头 `Authorization: Bearer <admin_token>`；服务启动时对环境变量 `ADMIN_BOOTSTRAP_TOKEN` 计算 `sha256`，请求时计算 header 的 `sha256` 并用 `hmac.compare_digest` 常量时间比较。v1 **不新增管理员表**（保持 7 张表），环境变量是唯一来源。`Settings` 新增 `app_env`（`dev`/`test`/`prod`）：`prod` 下 `ADMIN_BOOTSTRAP_TOKEN` 与 `FERNET_KEY` 必须非空且合法（Fernet Key 须为 32 字节 urlsafe-base64），否则启动失败；`dev`/`test` 下若 token 为空，则**所有 `/admin/*` 请求一律 401**（不得出现“空 token 放行”）。每个写操作产出一条结构化日志 `event=admin_audit`（method、path、tenant_id、status_code、request_id，**不含任何密钥/Token/Key 明文**）。
+
+**端点清单**
+
+| 端点 | 说明 |
+| :--- | :--- |
+| `POST /admin/tenants` | 开户 `{name, concurrency_limit?}`，初始余额恒为 0，返回 201 |
+| `GET /admin/tenants` · `GET /admin/tenants/{id}` | 列表（游标）/详情 |
+| `PATCH /admin/tenants/{id}` | 改 `name/status/concurrency_limit`，请求体必须带 `version`，不匹配返回 409（乐观锁，仅管理端使用） |
+| `POST /admin/tenants/{id}/recharges` | `{amount_micros>0}` + 请求头 **`Idempotency-Key`（必填）**。首次 201；同键同金额重放返回 200 与首次相同的结果，且**不得重复入账**；同键不同金额返回 409 `idempotency_conflict`。MySQL 事务内 `UPDATE tenants` 原子增量 + `INSERT quota_ledgers(change_type=RECHARGE, request_id=recharge:{tenant_id}:{Idempotency-Key})`；提交成功**之后**才对 Redis `quota:balance:{tenant_id}` 做 `INCRBY`（Key 不存在则跳过，由懒加载重建；Redis 失败仅告警，不回滚，由 M4 对账补偿；**重放请求不得再次 INCRBY**） |
+| `POST /admin/tenants/{id}/api-keys` | 签发 `{name, rpm_limit, tpm_limit, expires_at?}`；明文 `fg-` + `secrets.token_urlsafe(32)`，**仅本次响应返回一次**；库内只存 `key_prefix`（前 8 位）与 `key_hash`(SHA-256) |
+| `GET /admin/tenants/{id}/api-keys` | 列表，永不返回明文/哈希 |
+| `PATCH /admin/api-keys/{id}` | 改限额/过期时间/`name` |
+| `POST /admin/api-keys/{id}/revoke` | `is_active=false`；随后 best-effort 删除 Redis `auth:apikey:{key_hash}` 并向 `channel:cache_invalidate` 发布失效消息（Redis 失败仅告警，不影响吊销结果） |
+| `POST/GET /admin/channels` · `GET/PATCH /admin/channels/{id}` | 渠道 CRUD；`api_key_enc` 用 Fernet 加密，响应只返回脱敏值（如 `****abcd`）；“删除”为 `is_enabled=false` 软禁用 |
+| `PUT /admin/channels/{id}/models` | 整体替换该渠道的 `channel_models` 映射 `[{logical_model, upstream_model}]`（事务内先删后插，唯一键 `(channel_id, logical_model)`） |
+| `PUT /admin/pricings/{model_name}` · `GET /admin/pricings` · `GET /admin/pricings/{model_name}` | 定价 upsert/查询，单价为“每百万 Token 的微元数”，`default_max_tokens>0` |
+
+**M1 文件所有权**：
+- 任务 1（存储与基础设施）：`storage/mysql/{session,models}.py`、`storage/mysql/repositories/base.py`、`migrations/`、`errors.py`、`api/deps.py`、`api/admin/__init__.py`（路由聚合器）、`api/middlewares/`、`config.py`、`storage/redis/client.py`。
+- 任务 2（管理员鉴权/租户/充值）：`api/admin/{auth,tenants}.py`、`storage/mysql/repositories/{tenants,ledgers}.py`、对应 schemas 与测试。
+- 任务 3（Key/渠道/定价）：`api/admin/{api_keys,channels,pricing}.py`、`core/auth/key_hasher.py`、`core/crypto.py`、`storage/mysql/repositories/{api_keys,channels,pricings}.py`、对应 schemas 与测试。
+- 跨任务共享文件（`models.py`、`errors.py`、`deps.py`）只由任务 1 修改；其他任务需要变更时须向统筹者提出。
+
 ### 6.7 Mock 上游 (`mock_upstream`)
 
 可配置：首字延迟分布、吐字速率、固定/随机输出长度、按概率注入 `429/500/超时/中途断流`、返回/不返回 `usage`。它既是压测沙箱，也是故障转移、熔断、断连结算等 e2e 测试的确定性依赖。
