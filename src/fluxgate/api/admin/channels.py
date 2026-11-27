@@ -62,7 +62,6 @@ async def create_channel(
         timeout_ms=payload.timeout_ms,
     )
     await session.commit()
-    await session.refresh(channel)
     return _to_channel_response(channel)
 
 
@@ -137,7 +136,6 @@ async def update_channel(
         timeout_ms=payload.timeout_ms if "timeout_ms" in fields_set else None,
     )
     await session.commit()
-    await session.refresh(channel)
     return _to_channel_response(channel)
 
 
@@ -171,8 +169,6 @@ async def replace_channel_models(
     repo = ChannelRepository(session)
     replaced = await repo.replace_models(channel_id, mappings)
     await session.commit()
-    for row in replaced:
-        await session.refresh(row)
     return [ChannelModelResponse.from_orm_model(row) for row in replaced]
 
 

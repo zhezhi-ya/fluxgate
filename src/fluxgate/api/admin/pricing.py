@@ -45,7 +45,6 @@ async def upsert_pricing(
         default_max_tokens=payload.default_max_tokens,
     )
     await session.commit()
-    await session.refresh(pricing)
     return PricingResponse.from_orm_model(pricing)
 
 

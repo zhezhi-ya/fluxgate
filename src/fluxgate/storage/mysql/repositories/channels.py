@@ -3,7 +3,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from fluxgate.errors import NotFoundError
@@ -118,6 +118,10 @@ class ChannelRepository(BaseRepository[UpstreamChannel]):
 
         若渠道不存在则抛出 ``NotFoundError``；若插入中途出现任何异常，调用方或会话依赖回滚后
         原映射记录保持完整不丢失。
+
+        SQL 条数为常数（锁行 / 删除 / 一次 executemany 批量插入 / 一次回读），不随映射条数增长：
+        MySQL 无 INSERT RETURNING，逐行 ``session.add`` + flush 会产生 N 条 INSERT，故用 Core
+        批量插入，再在同一事务内回读带主键与时间戳的行（返回顺序与入参一致）。
         """
         channel = await self.get_for_update(channel_id)
         if channel is None:
@@ -128,19 +132,30 @@ class ChannelRepository(BaseRepository[UpstreamChannel]):
         )
         await self.session.flush()
 
-        created: list[ChannelModel] = []
-        for item in mappings:
-            row = ChannelModel(
-                channel_id=channel_id,
-                logical_model=item.logical_model,
-                upstream_model=item.upstream_model,
-            )
-            self.session.add(row)
-            created.append(row)
+        if not mappings:
+            return []
 
-        if created:
-            await self.session.flush()
-        return created
+        now = utcnow()
+        await self.session.execute(
+            insert(ChannelModel),
+            [
+                {
+                    "channel_id": channel_id,
+                    "logical_model": item.logical_model,
+                    "upstream_model": item.upstream_model,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+                for item in mappings
+            ],
+        )
+        stmt = (
+            select(ChannelModel)
+            .where(ChannelModel.channel_id == channel_id)
+            .execution_options(populate_existing=True)
+        )
+        by_logical = {row.logical_model: row for row in (await self.session.scalars(stmt)).all()}
+        return [by_logical[item.logical_model] for item in mappings]
 
 
 __all__ = ["ChannelModelMapping", "ChannelRepository"]

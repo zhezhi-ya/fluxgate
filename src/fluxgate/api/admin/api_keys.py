@@ -150,8 +150,8 @@ async def create_tenant_api_key(
         tpm_limit=payload.tpm_limit,
         expires_at=payload.expires_at,
     )
+    # expire_on_commit=False：提交后属性仍可用，绝不能再 refresh（会重新借出连接并开启悬空事务）
     await session.commit()
-    await session.refresh(api_key)
     return ApiKeyCreatedResponse.from_created(api_key, raw_key=raw_key)
 
 
@@ -202,8 +202,8 @@ async def update_api_key(
         expires_at=payload.expires_at,
         update_expires_at="expires_at" in payload.model_fields_set,
     )
+    # commit 后连接已归还连接池且不再 refresh：下面的 Redis 网络 I/O 不占用任何 MySQL 连接
     await session.commit()
-    await session.refresh(api_key)
 
     await _best_effort_invalidate_apikey_cache(
         request,
@@ -231,8 +231,8 @@ async def revoke_api_key(
         raise NotFoundError(f"API key {key_id} does not exist")
 
     await repo.revoke(api_key)
+    # commit 后连接已归还连接池且不再 refresh：下面的 Redis 网络 I/O 不占用任何 MySQL 连接
     await session.commit()
-    await session.refresh(api_key)
 
     await _best_effort_invalidate_apikey_cache(
         request,
