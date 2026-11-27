@@ -154,14 +154,13 @@ async def replace_channel_models(
     seen_logical: set[str] = set()
     mappings: list[ChannelModelMapping] = []
     for item in items:
-        # MySQL 表使用 utf8mb4_unicode_ci 不区分大小写唯一键，按 casefold 判重防止触发 500
-        folded = item.logical_model.casefold()
-        if folded in seen_logical:
+        # logical_model 列为 utf8mb4_bin（大小写敏感，0002 迁移），按原值精确判重即可
+        if item.logical_model in seen_logical:
             raise ValidationFailedError(
                 f"Duplicate logical_model '{item.logical_model}' in request body",
                 param="logical_model",
             )
-        seen_logical.add(folded)
+        seen_logical.add(item.logical_model)
         mappings.append(
             ChannelModelMapping(
                 logical_model=item.logical_model,

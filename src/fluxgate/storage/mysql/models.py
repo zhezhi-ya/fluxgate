@@ -6,6 +6,9 @@
 - ``tenants.version`` 仅用于管理端并发更新租户资料的乐观锁校验，不在 ORM 层开启自动版本递增，
   以确保异步账务 Worker 与充值的原子增量 SQL 不受影响。
 - 所有表统一使用 ``InnoDB`` 引擎与 ``utf8mb4`` 字符集。
+- 标识符列（``request_id``、模型名、``key_hash``）一律使用二进制排序规则（大小写敏感），
+  与 Redis Key 语义一致（迁移 ``0002_binary_identifier_collation``，DEV_SPEC 9 章强约束 7）；
+  其余文本列沿用表级 ``utf8mb4_unicode_ci``。
 """
 
 from datetime import UTC, datetime
@@ -66,6 +69,22 @@ class UsageSource(StrEnum):
 
     UPSTREAM = "upstream"
     ESTIMATED = "estimated"
+
+
+# 标识符列：大小写敏感的二进制排序规则
+BINARY_COLLATION = "utf8mb4_bin"
+
+
+def _binary_identifier(length: int) -> sa.String:
+    """大小写敏感（utf8mb4_bin）的 VARCHAR 标识符列类型。"""
+    return sa.String(length, collation=BINARY_COLLATION)
+
+
+def _hash_hex_char(length: int) -> sa.CHAR:
+    """十六进制摘要列类型：MySQL 下为 ``CHAR(n) CHARACTER SET ascii COLLATE ascii_bin``。"""
+    return sa.CHAR(length).with_variant(
+        mysql.CHAR(length, charset="ascii", collation="ascii_bin"), "mysql"
+    )
 
 
 _MYSQL_TABLE_KWARGS: dict[str, Any] = {
@@ -146,7 +165,7 @@ class ApiKey(Base):
     tenant_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     name: Mapped[str] = mapped_column(String(64), nullable=False)
     key_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
-    key_hash: Mapped[str] = mapped_column(sa.CHAR(64), nullable=False)
+    key_hash: Mapped[str] = mapped_column(_hash_hex_char(64), nullable=False)
     rpm_limit: Mapped[int] = mapped_column(
         Integer,
         nullable=False,
@@ -246,8 +265,8 @@ class ChannelModel(Base):
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     channel_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    logical_model: Mapped[str] = mapped_column(String(128), nullable=False)
-    upstream_model: Mapped[str] = mapped_column(String(128), nullable=False)
+    logical_model: Mapped[str] = mapped_column(_binary_identifier(128), nullable=False)
+    upstream_model: Mapped[str] = mapped_column(_binary_identifier(128), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         UTCDateTime(),
         nullable=False,
@@ -273,7 +292,7 @@ class ModelPricing(Base):
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
-    model_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    model_name: Mapped[str] = mapped_column(_binary_identifier(128), nullable=False)
     input_micros_per_1m: Mapped[int] = mapped_column(BigInteger, nullable=False)
     output_micros_per_1m: Mapped[int] = mapped_column(BigInteger, nullable=False)
     default_max_tokens: Mapped[int] = mapped_column(
@@ -308,7 +327,7 @@ class QuotaLedger(Base):
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
-    request_id: Mapped[str] = mapped_column(String(191), nullable=False)
+    request_id: Mapped[str] = mapped_column(_binary_identifier(191), nullable=False)
     tenant_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     change_type: Mapped[str] = mapped_column(String(32), nullable=False)
     amount_micros: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -332,10 +351,10 @@ class RequestLog(Base):
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
-    request_id: Mapped[str] = mapped_column(String(191), nullable=False)
+    request_id: Mapped[str] = mapped_column(_binary_identifier(191), nullable=False)
     tenant_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     api_key_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    model: Mapped[str] = mapped_column(String(128), nullable=False)
+    model: Mapped[str] = mapped_column(_binary_identifier(128), nullable=False)
     channel_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     prompt_tokens: Mapped[int] = mapped_column(
         Integer,

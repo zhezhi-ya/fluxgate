@@ -258,3 +258,136 @@ async def test_quota_ledgers_duplicate_request_id_conflict_and_cursor_repo(
             assert page3.next_cursor is None
     finally:
         await engine.dispose()
+
+
+# --------------------------------------------------------------------------- 0002 迁移专项
+BINARY_VARCHAR_COLUMNS: dict[tuple[str, str], str] = {
+    ("quota_ledgers", "request_id"): "utf8mb4_bin",
+    ("request_logs", "request_id"): "utf8mb4_bin",
+    ("request_logs", "model"): "utf8mb4_bin",
+    ("model_pricings", "model_name"): "utf8mb4_bin",
+    ("channel_models", "logical_model"): "utf8mb4_bin",
+    ("channel_models", "upstream_model"): "utf8mb4_bin",
+}
+KEY_HASH_COLUMN = ("api_keys", "key_hash")
+
+# (表, 索引名) -> [(列, 排序方向 A/D)]，以及是否唯一；两个版本间必须完全一致
+EXPECTED_INDEXES: dict[tuple[str, str], tuple[list[tuple[str, str]], bool]] = {
+    ("quota_ledgers", "uk_request_id"): ([("request_id", "A")], True),
+    ("quota_ledgers", "idx_tenant_id_id"): ([("tenant_id", "A"), ("id", "D")], False),
+    ("request_logs", "idx_tenant_created"): ([("tenant_id", "A"), ("created_at", "D")], False),
+    ("request_logs", "idx_request_id"): ([("request_id", "A")], False),
+    ("model_pricings", "uk_model_name"): ([("model_name", "A")], True),
+    ("channel_models", "uk_channel_logical_model"): (
+        [("channel_id", "A"), ("logical_model", "A")],
+        True,
+    ),
+    ("channel_models", "idx_logical_model"): ([("logical_model", "A")], False),
+    ("api_keys", "uk_key_hash"): ([("key_hash", "A")], True),
+    ("api_keys", "idx_tenant_id"): ([("tenant_id", "A")], False),
+}
+
+
+async def _fetch_column_collations() -> dict[tuple[str, str], tuple[str, str]]:
+    engine = create_mysql_engine(get_settings())
+    try:
+        async with engine.connect() as conn:
+            rows = (
+                await conn.execute(
+                    text(
+                        "SELECT TABLE_NAME, COLUMN_NAME, CHARACTER_SET_NAME, COLLATION_NAME "
+                        "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() "
+                        "AND COLLATION_NAME IS NOT NULL"
+                    )
+                )
+            ).all()
+    finally:
+        await engine.dispose()
+    return {(r[0], r[1]): (r[2], r[3]) for r in rows}
+
+
+async def _fetch_indexes() -> dict[tuple[str, str], tuple[list[tuple[str, str]], bool]]:
+    engine = create_mysql_engine(get_settings())
+    try:
+        async with engine.connect() as conn:
+            rows = (
+                await conn.execute(
+                    text(
+                        "SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME, COLLATION, NON_UNIQUE "
+                        "FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() "
+                        "ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX"
+                    )
+                )
+            ).all()
+    finally:
+        await engine.dispose()
+    result: dict[tuple[str, str], tuple[list[tuple[str, str]], bool]] = {}
+    for table, index, column, direction, non_unique in rows:
+        cols, _ = result.setdefault((table, index), ([], not int(non_unique)))
+        cols.append((column, direction))
+    return result
+
+
+async def _assert_schema_state(*, binary: bool) -> None:
+    collations = await _fetch_column_collations()
+    for key, bin_collation in BINARY_VARCHAR_COLUMNS.items():
+        expected = ("utf8mb4", bin_collation if binary else "utf8mb4_unicode_ci")
+        assert collations[key] == expected, key
+    expected_hash = ("ascii", "ascii_bin") if binary else ("utf8mb4", "utf8mb4_unicode_ci")
+    assert collations[KEY_HASH_COLUMN] == expected_hash
+    # 非标识符列不受影响
+    assert collations[("tenants", "name")] == ("utf8mb4", "utf8mb4_unicode_ci")
+
+    indexes = await _fetch_indexes()
+    for key, expected_index in EXPECTED_INDEXES.items():
+        assert indexes.get(key) == expected_index, key
+
+
+async def test_migration_0002_upgrade_downgrade_round_trip_on_real_mysql() -> None:
+    """0001 -> 0002 -> 0001 -> 0002：排序规则切换、数据保留、唯一/降序索引不丢；结束停在 head。"""
+    engine = create_mysql_engine(get_settings())
+    try:
+        run_alembic("downgrade", "base")
+        run_alembic("upgrade", "0001_initial")
+        await _assert_schema_state(binary=False)
+
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO quota_ledgers (request_id, tenant_id, change_type, "
+                    "amount_micros, balance_after_micros) VALUES ('recharge:1:Keep', 1, "
+                    "'RECHARGE', 5, 5)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO api_keys (tenant_id, name, key_prefix, key_hash) "
+                    "VALUES (1, 'k', 'fg-abcdef', :h)"
+                ),
+                {"h": "ab" * 32},
+            )
+
+        run_alembic("upgrade", "head")
+        await _assert_schema_state(binary=True)
+        async with engine.connect() as conn:
+            kept = (
+                await conn.execute(
+                    text("SELECT request_id FROM quota_ledgers WHERE request_id = 'recharge:1:Keep'")
+                )
+            ).all()
+            # 二进制排序规则下大小写不同即不同
+            miss = (
+                await conn.execute(
+                    text("SELECT request_id FROM quota_ledgers WHERE request_id = 'recharge:1:keep'")
+                )
+            ).all()
+        assert len(kept) == 1 and miss == []
+
+        run_alembic("downgrade", "0001_initial")
+        await _assert_schema_state(binary=False)
+        run_alembic("upgrade", "head")
+        await _assert_schema_state(binary=True)
+    finally:
+        await engine.dispose()
+        run_alembic("downgrade", "base")
+        run_alembic("upgrade", "head")
