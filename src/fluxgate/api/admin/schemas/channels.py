@@ -3,7 +3,7 @@
 from datetime import datetime
 from enum import StrEnum
 from typing import Self
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from pydantic import (
     BaseModel,
@@ -15,7 +15,9 @@ from pydantic import (
     model_validator,
 )
 
+from fluxgate.config import get_settings
 from fluxgate.core.model_names import MODEL_NAME_MAX_LENGTH, validate_model_name
+from fluxgate.core.proxy.url_policy import validate_upstream_host
 from fluxgate.storage.mysql.models import ChannelModel, UpstreamChannel
 
 MAX_CHANNEL_NAME_LENGTH = 128
@@ -36,8 +38,12 @@ class ProviderType(StrEnum):
     MOCK = "mock"
 
 
-def normalize_http_base_url(value: str) -> str:
-    """校验 http/https URL 合法性并去除末尾斜杠。"""
+def normalize_http_base_url(value: str, *, allow_private: bool | None = None) -> str:
+    """校验 http/https URL 合法性（含 SSRF 静态防护）并去除末尾斜杠。
+
+    ``allow_private`` 为 None 时取 ``Settings.allow_private_upstream_urls``；链路本地/元数据地址、
+    歧义数字主机与含 ``..`` 的路径在任何环境下都会被拒绝。
+    """
     raw = value.strip()
     if not raw:
         raise ValueError("base_url must not be empty")
@@ -58,6 +64,11 @@ def normalize_http_base_url(value: str) -> str:
         _ = parts.port
     except ValueError as exc:
         raise ValueError("base_url contains an invalid port") from exc
+    if any(unquote(segment) == ".." for segment in parts.path.split("/")):
+        raise ValueError("base_url path must not contain '..' segments")
+    if allow_private is None:
+        allow_private = get_settings().allow_private_upstream_urls
+    validate_upstream_host(parts.hostname, allow_private=allow_private)
 
     cleaned_path = parts.path.rstrip("/")
     normalized = urlunsplit((scheme, parts.netloc, cleaned_path, "", ""))

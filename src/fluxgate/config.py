@@ -122,6 +122,14 @@ class Settings(BaseSettings):
         description="渠道上游 API Key 对称加密主密钥（32 字节 URL-safe Base64，见 DEV_SPEC 6.1）",
     )
 
+    # 上游渠道 SSRF 防护：是否允许 base_url 指向回环/私网/localhost
+    # （dev/test 默认 True，prod 默认 False）；链路本地/云元数据网段
+    # （169.254.0.0/16、fe80::/10）在任何环境下都被拒绝。
+    allow_private_upstream_urls: bool = Field(
+        default=True,
+        description="是否允许渠道 base_url 使用回环/私网/localhost 主机（prod 默认 False）",
+    )
+
     # 可观测配置
     log_level: LogLevel = Field(
         default="INFO",
@@ -154,6 +162,15 @@ class Settings(BaseSettings):
         ge=1,
         description="额度预冻结凭证 TTL（秒）",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_allow_private_upstream_urls(cls, data: object) -> object:
+        """未显式配置（含 compose 透传的空字符串）时：prod 默认 False，其余环境默认 True。"""
+        if isinstance(data, dict) and data.get("allow_private_upstream_urls") in (None, ""):
+            env = str(data.get("app_env", "dev")).strip().lower()
+            data = {**data, "allow_private_upstream_urls": env != "prod"}
+        return data
 
     @field_validator("app_env", mode="before")
     @classmethod

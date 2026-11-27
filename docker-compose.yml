@@ -70,6 +70,8 @@ services:
       # 密钥不提供回退值：留空时 dev 下 /admin/* 一律 401、渠道密钥接口 503；prod 下启动即失败。
       ADMIN_BOOTSTRAP_TOKEN: ${ADMIN_BOOTSTRAP_TOKEN:-}
       FERNET_KEY: ${FERNET_KEY:-}
+      # 留空 = 按环境默认（dev/test 允许回环/私网上游，prod 禁止）
+      ALLOW_PRIVATE_UPSTREAM_URLS: ${ALLOW_PRIVATE_UPSTREAM_URLS:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       AUTH_L1_TTL_SECONDS: ${AUTH_L1_TTL_SECONDS:-5}
       AUTH_L2_TTL_SECONDS: ${AUTH_L2_TTL_SECONDS:-1800}

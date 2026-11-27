@@ -33,6 +33,7 @@ Copy-Item .env.example .env
 > - `APP_ENV` 支持 `dev`（默认）、`test`、`prod`。
 > - 当 `APP_ENV=prod` 时，`ADMIN_BOOTSTRAP_TOKEN` 与 `FERNET_KEY` 必须非空，且 `FERNET_KEY` 必须为合法的 32 字节 URL-safe Base64 密钥（可通过 `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` 生成），否则服务启动即拒绝构造配置。
 > - `prod` 还会**拒绝 `.env.example` 中的公开示例值**（`change-me-*` 形式的 Token/密钥，以及全零 Fernet Key），并**关闭** `/docs`、`/redoc`、`/openapi.json`（避免未授权方枚举 `/admin/*` 接口）。`dev`/`test` 不受影响。
+> - 渠道 `base_url` 的 SSRF 静态防护：任何环境拒绝链路本地/云元数据 IP 字面量（`169.254.0.0/16`、`fe80::/10`）、歧义数字主机与含 `..` 的路径；`ALLOW_PRIVATE_UPSTREAM_URLS`（`dev`/`test` 默认 `true`，`prod` 默认 `false`）为 `false` 时还会拒绝回环/私网/`localhost`。DNS 解析后的二次校验由 M2 出站层负责。
 > - `docker-compose.yml` 的 `gateway` / `workers` 透传 `APP_ENV`（默认 `dev`）、连接池与 TTL 变量；`ADMIN_BOOTSTRAP_TOKEN` / `FERNET_KEY` **没有回退值**（留空时 dev 下 `/admin/*` 一律 401），请在 `.env` 或环境中显式提供。
 > - 当 `APP_ENV` 为 `dev` 或 `test` 且未配置管理员鉴权或 Token 为空时，所有 `/admin/*` 请求默认 fail-closed 返回 `401`。
 > - MySQL（`asyncmy` 驱动）与 Redis（`redis.asyncio`，`decode_responses=True`）连接池大小、超时、回收周期均可通过 `.env` 中的 `MYSQL_POOL_*` / `REDIS_*` 环境变量调整。
