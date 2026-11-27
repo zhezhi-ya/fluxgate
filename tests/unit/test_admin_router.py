@@ -22,13 +22,17 @@ def _make_fake_module(name: str) -> ModuleType:
 
 
 async def test_default_app_admin_routes_fail_closed_401(client: httpx.AsyncClient) -> None:
-    """当前仓库尚无 api/admin/auth.py 时，所有 /admin 及 /admin/* 请求必须返回 401。"""
+    """默认应用（auth 模块已就绪、未携带 token）：已注册的 /admin 端点一律 401。
+
+    注：auth.py 就绪后聚合器不再注册兜底通配路由（未注册路径为 404，属正常路由行为）；
+    "auth 模块缺失 → 全部 401" 的 fail-closed 路径由下面的 monkeypatch 用例覆盖。
+    """
     for method, path in (
-        ("GET", "/admin"),
         ("GET", "/admin/tenants"),
         ("POST", "/admin/tenants"),
-        ("PUT", "/admin/pricings/gpt-4o"),
-        ("POST", "/admin/api-keys/1/revoke"),
+        ("GET", "/admin/tenants/1"),
+        ("PATCH", "/admin/tenants/1"),
+        ("POST", "/admin/tenants/1/recharges"),
     ):
         resp = await client.request(method, path)
         assert resp.status_code == 401, f"{method} {path} returned {resp.status_code}"

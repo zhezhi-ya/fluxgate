@@ -17,6 +17,7 @@ from fluxgate.api.middlewares import (
     UnhandledErrorMiddleware,
     register_exception_handlers,
 )
+from fluxgate.api.middlewares.admin_audit import AdminAuditMiddleware
 from fluxgate.config import get_settings
 from fluxgate.errors import build_error_payload
 from fluxgate.logging import setup_logging
@@ -56,6 +57,7 @@ def create_app() -> FastAPI:
 
     register_exception_handlers(application)
     application.add_middleware(UnhandledErrorMiddleware)
+    application.add_middleware(AdminAuditMiddleware)
     application.add_middleware(TraceMiddleware)
 
     @application.get("/healthz", tags=["ops"])
