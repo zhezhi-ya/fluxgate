@@ -343,7 +343,7 @@ fluxgate/                              # 工作区根目录 (H:\Project\后端)
 | 测试 | `pytest` + `pytest-asyncio` + `testcontainers`（或 docker compose 起依赖）+ `fakeredis` 仅限不含 Lua 的纯逻辑单测 | **Lua/Stream 行为必须用真 Redis 集成测试**，fakeredis 不可信 |
 | 压测 | `Locust` | QPS/P99 报告 |
 | 质量 | `ruff` + `mypy` + `pre-commit` | 统一风格 |
-| 版本 / 依赖 | Python 3.12 + `uv`（决策 D1 ✅） | 现代 asyncio（`TaskGroup`、`asyncio.timeout`）；`uv.lock` 锁定依赖 |
+| 版本 / 依赖 | Python 3.12，运行环境优先用 **Anaconda 环境 `fluxgate`**（决策 D1 ✅ 已修订）；依赖声明在 `pyproject.toml`，用 `pip install -e ".[dev]"` 安装 | 现代 asyncio（`TaskGroup`、`asyncio.timeout`）；`uv` 仅作为可选的加速安装器 |
 
 **工程约定**：全链路 `request_id`；所有金额为整数微元；时间统一 UTC；配置只来自环境变量；密钥永不入日志；Lua 脚本入库为独立 `.lua` 文件并有对应集成测试。
 
@@ -417,7 +417,7 @@ fluxgate/                              # 工作区根目录 (H:\Project\后端)
 
 | 编号 | 事项 | 决议 |
 | :-- | :--- | :--- |
-| D1 ✅ | Python 版本与依赖管理 | 使用 **`uv`** 管理，固定 **Python 3.12**（项目内 `.venv`，不影响本机现有环境）；若 `uv` 不可用，退而在 `H:\Anaconda\envs` 下创建 3.12 环境 |
+| D1 ✅ | Python 版本与依赖管理 | **修订（负责人要求优先用 Anaconda）**：在 `H:\Anaconda\envs\fluxgate` 创建 **Python 3.12** 环境，依赖由 `pyproject.toml` 声明、`pip install -e ".[dev]"` 安装；不再强依赖 `uv`，仓库不提交 `.venv`。原方案（`uv` + 项目内 `.venv`）作为备选 |
 | D2 ✅ | Redis 部署形态 | **v1 单实例 Redis**，Lua 一次操作多个 Key。日后若迁移 Cluster，需逐一检查脚本与 Key 命名，确保同一次调用涉及的 Key 落在同一哈希槽（hash tag）；此项仅作设计讨论点 |
 | D3 ✅ | 管理端鉴权 | **独立管理员 Token**：首次部署由环境变量初始化，数据库仅存其哈希；所有 `/admin/*` 统一经中间件鉴权，与租户 API Key 分开验证。后续需要多人管理/权限时，新增管理员登录与角色检查，将中间件切换为 JWT 验证，调用方完成切换后停用旧 Token |
 | D4 ✅ | 开发/测试环境 | **Docker Compose**（本机已有 Docker 29 / Compose v5）起 MySQL + Redis |
