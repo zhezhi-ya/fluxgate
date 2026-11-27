@@ -1,5 +1,6 @@
 """请求链路追踪纯 ASGI 中间件：读取或生成 X-Request-ID 并写入上下文与响应头。"""
 
+import re
 import uuid
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -9,15 +10,16 @@ from fluxgate.logging import request_id_ctx_var
 REQUEST_ID_HEADER = "X-Request-ID"
 _REQUEST_ID_HEADER_BYTES = b"x-request-id"
 _MAX_REQUEST_ID_LEN = 128
+# 仅允许“安全字符集”：不含空白（防日志 key=value 字段注入）、引号、反斜杠、分号、尖括号等。
+# X-Request-ID 只用于链路追踪；账务 request_id 必须由服务端生成（DEV_SPEC 9 章强约束 1）。
+_SAFE_REQUEST_ID_RE = re.compile(rf"[A-Za-z0-9._:/@+=~-]{{1,{_MAX_REQUEST_ID_LEN}}}")
 
 
 def _sanitize_request_id(raw_value: str | None) -> str:
-    """校验客户端传入的 X-Request-ID；缺失、空白、过长或含控制字符时生成新 UUID。"""
+    """校验客户端传入的 X-Request-ID；缺失、过长或含非安全字符（含空格）时重新生成 UUID。"""
     if raw_value is not None:
         candidate = raw_value.strip()
-        if 1 <= len(candidate) <= _MAX_REQUEST_ID_LEN and all(
-            0x21 <= ord(ch) <= 0x7E or ch == " " for ch in candidate
-        ):
+        if _SAFE_REQUEST_ID_RE.fullmatch(candidate):
             return candidate
     return str(uuid.uuid4())
 

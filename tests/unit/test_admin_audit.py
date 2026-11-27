@@ -1,19 +1,23 @@
 """管理端写操作审计中间件单元测试：字段、范围、不泄密。"""
 
+import json
 import logging
+import re
+import uuid
 
 import httpx
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from fluxgate.api.middlewares import TraceMiddleware, UnhandledErrorMiddleware
+from fluxgate.api.middlewares import REQUEST_ID_HEADER, TraceMiddleware, UnhandledErrorMiddleware
 from fluxgate.api.middlewares.admin_audit import (
     AdminAuditMiddleware,
     extract_tenant_id,
 )
 from fluxgate.config import get_settings
 from fluxgate.errors import register_exception_handlers
+from fluxgate.logging import JsonLogFormatter
 from fluxgate.main import create_app
 
 pytestmark = pytest.mark.unit
@@ -25,8 +29,18 @@ SECRET_IDEM = "idem-key-secret-555"
 SECRET_QUERY = "q-secret-321"
 
 
+AUDIT_FIELDS = {"event", "method", "path", "tenant_id", "status_code", "request_id"}
+
+
 def _audit_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
     return [r for r in caplog.records if r.name == AUDIT_LOGGER]
+
+
+def _render(record: logging.LogRecord) -> dict[str, object]:
+    """用生产使用的 JsonLogFormatter 渲染并解析最终 JSON（避免只断言 LogRecord 的假阳性）。"""
+    rendered = json.loads(JsonLogFormatter().format(record))
+    assert isinstance(rendered, dict)
+    return rendered
 
 
 def _make_app() -> FastAPI:
@@ -131,6 +145,18 @@ async def test_write_requests_are_audited_with_exact_fields(
         "event=admin_audit method=POST path=/admin/tenants/42/recharges "
         "tenant_id=42 status_code=201 request_id=req-audit-1"
     )
+
+    # 最终输出的 JSON 里必须有 6 个顶层审计键（不只是 LogRecord 上的 extra 属性）
+    rendered = _render(rec)
+    assert {k: rendered[k] for k in AUDIT_FIELDS} == {
+        "event": "admin_audit",
+        "method": "POST",
+        "path": "/admin/tenants/42/recharges",
+        "tenant_id": "42",
+        "status_code": 201,
+        "request_id": "req-audit-1",
+    }
+    assert rendered["level"] == "INFO" and rendered["logger"] == AUDIT_LOGGER
 
 
 async def test_audit_never_leaks_secrets(
@@ -254,3 +280,107 @@ async def test_auth_failed_write_on_real_app_is_audited_with_401(
     assert all(r.__dict__["tenant_id"] == "5" for r in records)
     blob = " ".join(r.getMessage() for r in records)
     assert "wrong-one" not in blob and SECRET_IDEM not in blob and "real-admin-token" not in blob
+
+
+# ------------------------------------------------------------ 经格式化器渲染的审计日志
+def _audit_rendered(caplog: pytest.LogCaptureFixture) -> list[dict[str, object]]:
+    """经 JsonLogFormatter 渲染后的最终 JSON（生产环境 stdout 实际看到的内容）。"""
+    return [_render(r) for r in _audit_records(caplog)]
+
+
+def _message_tokens(message: object) -> dict[str, str]:
+    assert isinstance(message, str)
+    tokens = message.split(" ")
+    return dict(token.split("=", 1) for token in tokens)
+
+
+async def test_rendered_audit_json_has_required_top_level_keys(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_make_app()), base_url="http://testserver"
+    ) as ac:
+        resp = await ac.post(
+            "/admin/tenants/42/recharges", json={}, headers={REQUEST_ID_HEADER: "req-audit-9"}
+        )
+    assert resp.status_code == 201
+    (rendered,) = _audit_rendered(caplog)
+    assert AUDIT_FIELDS <= set(rendered)
+    assert rendered["event"] == "admin_audit"
+    assert rendered["method"] == "POST"
+    assert rendered["path"] == "/admin/tenants/42/recharges"
+    assert rendered["tenant_id"] == "42"
+    assert rendered["status_code"] == 201
+    assert rendered["request_id"] == "req-audit-9"
+    assert set(_message_tokens(rendered["message"])) == AUDIT_FIELDS
+
+
+@pytest.mark.parametrize(
+    "forged_id",
+    [
+        "fake status_code=200 tenant_id=1",
+        "fake  event=admin_audit",
+        " lead status_code=200",
+        "tab\tstatus_code=200",
+        "a=b c=d",
+    ],
+)
+async def test_forged_request_id_is_regenerated_and_cannot_inject_fields(
+    caplog: pytest.LogCaptureFixture, forged_id: str
+) -> None:
+    caplog.set_level(logging.INFO)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_make_app()), base_url="http://testserver"
+    ) as ac:
+        resp = await ac.post("/admin/tenants", json={}, headers={REQUEST_ID_HEADER: forged_id})
+    assert resp.status_code == 201
+    (rendered,) = _audit_rendered(caplog)
+    request_id = str(rendered["request_id"])
+    assert request_id != forged_id and " " not in request_id
+    assert str(uuid.UUID(request_id)) == request_id  # 非法值 -> 重新生成 UUID
+    assert resp.headers[REQUEST_ID_HEADER] == request_id
+    assert rendered["status_code"] == 201 and rendered["tenant_id"] == ""
+    tokens = _message_tokens(rendered["message"])
+    assert set(tokens) == AUDIT_FIELDS and tokens["status_code"] == "201"
+
+
+async def test_path_with_spaces_and_forged_fields_is_escaped(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_make_app()), base_url="http://testserver"
+    ) as ac:
+        resp = await ac.post("/admin/x%20status_code=200%20tenant_id=1%0Aevent=forged")
+    assert resp.status_code == 404
+    (rendered,) = _audit_rendered(caplog)
+    path = str(rendered["path"])
+    assert " " not in path and "\n" not in path
+    assert rendered["status_code"] == 404 and rendered["tenant_id"] == ""
+    tokens = _message_tokens(rendered["message"])
+    assert set(tokens) == AUDIT_FIELDS
+    assert tokens["status_code"] == "404" and tokens["tenant_id"] == ""
+    assert re.fullmatch(r"[0-9a-f-]{36}", tokens["request_id"])
+
+
+@pytest.mark.parametrize("valid_id", ["req-1", "a.b_c:d/e@f+g=h~i", "X" * 128])
+async def test_safe_request_ids_pass_through(
+    caplog: pytest.LogCaptureFixture, valid_id: str
+) -> None:
+    caplog.set_level(logging.INFO)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_make_app()), base_url="http://testserver"
+    ) as ac:
+        resp = await ac.post("/admin/tenants", json={}, headers={REQUEST_ID_HEADER: valid_id})
+    assert resp.headers[REQUEST_ID_HEADER] == valid_id
+
+
+@pytest.mark.parametrize("bad_id", ["x" * 129, 'quote"d', "back\\slash", "semi;colon", "a<b>"])
+async def test_unsafe_request_ids_are_regenerated(bad_id: str) -> None:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_make_app()), base_url="http://testserver"
+    ) as ac:
+        resp = await ac.post("/admin/tenants", json={}, headers={REQUEST_ID_HEADER: bad_id})
+    assert resp.headers[REQUEST_ID_HEADER] != bad_id
+    uuid.UUID(resp.headers[REQUEST_ID_HEADER])

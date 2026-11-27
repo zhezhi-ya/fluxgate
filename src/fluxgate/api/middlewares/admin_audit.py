@@ -39,8 +39,8 @@ def extract_tenant_id(path: str) -> str:
 
 
 def _sanitize_path(path: str) -> str:
-    """转义控制/非 ASCII 字符并截断，防止日志注入。"""
-    escaped = path.encode("unicode_escape").decode("ascii")
+    """转义控制/非 ASCII 字符与空格并截断，防止日志注入（``key=value`` 以空格分隔字段）。"""
+    escaped = path.encode("unicode_escape").decode("ascii").replace(" ", "\\x20")
     return escaped[:_MAX_LOGGED_PATH_LEN]
 
 
