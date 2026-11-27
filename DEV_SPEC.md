@@ -395,6 +395,15 @@ fluxgate/                              # 工作区根目录 (H:\Project\后端)
 
 **测试分层**：`unit`（计费取整、熔断状态机、路由算法）→ `integration`（真 Redis 的 Lua 原子性与并发、真 MySQL 的事务幂等）→ `e2e`（Mock 上游 + 断连/故障转移/超扣场景）。**并发正确性类测试**（超扣、幂等、重复消费）为合并门禁。
 
+**M2–M4 强约束（v1.3 新增，沉淀自 M1 跨模块评审，后续任务卡必须原样引用，与 6.3 正文冲突时以本节为准）**：
+1. **账务 `request_id` 必须由网关服务端生成**（如 `consume:{uuid4()}`），**严禁**直接使用客户端可控的 `X-Request-ID` 作为 `quota_ledgers.request_id` 或 `quota:reservation:{req_id}`；`X-Request-ID` 仅用于链路追踪。不同类型流水使用不同前缀（`recharge:` / `consume:` / `adjust:`）。
+2. **账务落库锁序**：`billing_consumer` 的单事务必须与 M1 充值保持同一锁序——先快速路径查 `uk_request_id` → `UPDATE tenants`（排他行锁）→ 读新余额 → `INSERT quota_ledgers`（撞 `uk_request_id` 则 ROLLBACK 并 ACK）；一个事务内处理多个租户时必须按 `tenant_id ASC` 排序。此条取代 6.3 第 6 条中“先 INSERT 后 UPDATE”的字面顺序。
+3. **充值同步与懒加载竞态（防双倍加款）**：M4 的余额懒加载必须在同一个 MySQL 一致性读事务里同时读取 `tenants.balance_micros` 与该租户 `RECHARGE` 流水的最大 `id`，原子写入 `quota:balance:{tid}` 与水位键 `quota:recharge_seq:{tid}`；`incrby_if_exists.lua` 须新增参数 `ledger_id`，仅当余额 Key 存在**且** `ledger_id` 大于水位时才 `INCRBY` 并推进水位。该改造属于 M4 交付范围并需有并发集成测试。
+4. **租户状态缓存失效**：M3 一旦缓存租户 `status` / `concurrency_limit`，`PATCH /admin/tenants/{id}` 必须同步删缓存并向 `channel:cache_invalidate` 发布 `{"type":"tenant","tenant_id":N}`。
+5. **Lua 执行器**：M3 开始前在 `storage/redis/` 提供统一的脚本执行器（进程级缓存 SHA1，`EVALSHA`，遇 `NoScriptError` 自动 `SCRIPT LOAD` 重试），禁止在热路径每次 `register_script`。
+6. **上游 SSRF**：M2 的 `httpx` 出站层须在 DNS 解析后再次校验目标 IP（防 DNS rebinding）；任何环境都封禁链路本地/元数据网段 `169.254.0.0/16`、`fe80::/10`。
+7. **标识符大小写**：`request_id`、模型名等标识符一律大小写敏感（二进制排序规则），与 Redis Key 语义一致。
+
 ---
 
 ## 10. 审计修订记录（v1.0 → v1.1）
