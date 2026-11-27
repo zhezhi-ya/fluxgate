@@ -29,18 +29,26 @@ pip install -e ".[dev]"
 Copy-Item .env.example .env
 ```
 
-### 2. 启动基础存储依赖（MySQL 8.0 + Redis 7）
+> **安全配置说明（`APP_ENV`）**：
+> - `APP_ENV` 支持 `dev`（默认）、`test`、`prod`。
+> - 当 `APP_ENV=prod` 时，`ADMIN_BOOTSTRAP_TOKEN` 与 `FERNET_KEY` 必须非空，且 `FERNET_KEY` 必须为合法的 32 字节 URL-safe Base64 密钥（可通过 `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` 生成），否则服务启动即拒绝构造配置。
+> - 当 `APP_ENV` 为 `dev` 或 `test` 且未配置管理员鉴权或 Token 为空时，所有 `/admin/*` 请求默认 fail-closed 返回 `401`。
+> - MySQL（`asyncmy` 驱动）与 Redis（`redis.asyncio`，`decode_responses=True`）连接池大小、超时、回收周期均可通过 `.env` 中的 `MYSQL_POOL_*` / `REDIS_*` 环境变量调整。
+
+### 2. 启动基础存储依赖并执行数据库迁移
 
 ```powershell
-docker compose up -d mysql redis
-# 或使用辅助脚本（自动等待健康检查通过）：
-powershell -ExecutionPolicy Bypass -File .\scripts\dev_up.ps1
+# 启动 MySQL 8.0 与 Redis 7 并等待健康检查通过：
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\dev_up.ps1
+
+# 执行 Alembic 数据库迁移至最新版本：
+alembic upgrade head
 ```
 
 停止依赖可使用：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\dev_down.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\dev_down.ps1
 ```
 
 ### 3. 启动网关服务
@@ -50,29 +58,35 @@ powershell -ExecutionPolicy Bypass -File .\scripts\dev_down.ps1
 uvicorn fluxgate.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-验证存活探针：
+验证存活与就绪探针：
 
 ```powershell
 curl http://127.0.0.1:8000/healthz
 # {"status":"ok"}
+
+curl http://127.0.0.1:8000/readyz
+# {"status":"ok","checks":{"mysql":"ok","redis":"ok"}}
 ```
 
 ---
 
 ## 代码检查与测试
 
-在 `fluxgate` Conda 环境下（或直接通过 `H:\Anaconda\envs\fluxgate\Scripts\` 调用）：
+在 `fluxgate` Conda 环境下（或直接通过 `H:\Anaconda\envs\fluxgate\python.exe -m ...` 调用）：
 
 ```powershell
 # 代码风格与格式检查
 ruff check .
 ruff format --check .
 
-# 静态类型检查
-mypy src
+# 静态类型检查（strict 模式）
+mypy src tests
 
 # 运行单元测试（无需启动 Docker 依赖）
 pytest -m "not integration and not e2e"
+
+# 运行集成测试（需先通过 dev_up.ps1 启动真实 MySQL 8.0 与 Redis 7）
+pytest -m integration
 ```
 
 ---

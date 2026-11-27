@@ -1,4 +1,4 @@
-"""Alembic 异步迁移运行环境，从 Settings 读取 MySQL DSN（对应 DEV_SPEC 第 7.1、8 章）。"""
+"""Alembic 异步迁移运行环境，从 Settings 或 Config 读取 DSN（见 DEV_SPEC 第 7.1、8 章）。"""
 
 import asyncio
 from logging.config import fileConfig
@@ -9,21 +9,27 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from fluxgate.config import get_settings
+from fluxgate.storage.mysql.models import Base
 
 config = context.config
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-# TODO(M1): 导入 ORM Base 并赋值 target_metadata = Base.metadata
-target_metadata = None
+target_metadata = Base.metadata
+
+
+def _resolve_mysql_dsn() -> str:
+    configured_url = config.get_main_option("sqlalchemy.url")
+    if configured_url:
+        return configured_url
+    return get_settings().mysql_dsn
 
 
 def run_migrations_offline() -> None:
     """以离线模式生成迁移 SQL（无需建立数据库连接）。"""
-    settings = get_settings()
     context.configure(
-        url=settings.mysql_dsn,
+        url=_resolve_mysql_dsn(),
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
@@ -46,9 +52,8 @@ def do_run_migrations(connection: Connection) -> None:
 
 async def run_async_migrations() -> None:
     """创建 SQLAlchemy 异步引擎并执行在线迁移。"""
-    settings = get_settings()
     connectable = create_async_engine(
-        settings.mysql_dsn,
+        _resolve_mysql_dsn(),
         poolclass=pool.NullPool,
     )
 
@@ -59,7 +64,12 @@ async def run_async_migrations() -> None:
 
 
 def run_migrations_online() -> None:
-    """以在线模式运行异步数据库迁移。"""
+    """以在线模式运行数据库迁移（支持外部注入已有 Connection 或自动启动事件循环）。"""
+    provided_connection = config.attributes.get("connection")
+    if isinstance(provided_connection, Connection):
+        do_run_migrations(provided_connection)
+        return
+
     asyncio.run(run_async_migrations())
 
 

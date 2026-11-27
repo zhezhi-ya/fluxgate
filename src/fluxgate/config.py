@@ -1,12 +1,33 @@
-"""应用全局配置模块，统一从环境变量或 .env 加载（对应 DEV_SPEC 第 5、8 章）。"""
+"""应用全局配置模块，统一从环境变量或 .env 加载（对应 DEV_SPEC 第 5、6.6.1、8 章）。"""
 
+import base64
+import binascii
 from functools import lru_cache
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import Field, SecretStr, field_validator
+from cryptography.fernet import Fernet
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+AppEnv = Literal["dev", "test", "prod"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+
+
+def _is_valid_fernet_key(raw_key: str) -> bool:
+    """校验字符串是否为合法的 32 字节 URL-safe Base64 编码 Fernet 密钥。"""
+    if not raw_key or raw_key != raw_key.strip() or "+" in raw_key or "/" in raw_key:
+        return False
+    try:
+        key_bytes = raw_key.encode("ascii")
+        decoded = base64.urlsafe_b64decode(key_bytes)
+        if len(decoded) != 32:
+            return False
+        if base64.urlsafe_b64encode(decoded) != key_bytes:
+            return False
+        Fernet(key_bytes)
+    except (UnicodeEncodeError, binascii.Error, ValueError):
+        return False
+    return True
 
 
 class Settings(BaseSettings):
@@ -17,26 +38,73 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
+        hide_input_in_errors=True,
+    )
+
+    # 运行环境：dev / test / prod（见 DEV_SPEC 6.6.1）
+    app_env: AppEnv = Field(
+        default="dev",
+        description="应用运行环境（dev / test / prod）；prod 强制校验管理端 Token 与 Fernet 密钥",
     )
 
     # 核心存储连接
     mysql_dsn: str = Field(
         default="mysql+asyncmy://fluxgate:fluxgate@127.0.0.1:23306/fluxgate?charset=utf8mb4",
-        description="MySQL 8.0 SQLAlchemy 异步连接串",
+        description="MySQL 8.0 SQLAlchemy 异步连接串（asyncmy 驱动）",
     )
+    mysql_pool_size: int = Field(
+        default=10,
+        ge=1,
+        description="MySQL 异步连接池常驻连接数",
+    )
+    mysql_max_overflow: int = Field(
+        default=20,
+        ge=0,
+        description="MySQL 异步连接池最大溢出连接数",
+    )
+    mysql_pool_timeout: int = Field(
+        default=30,
+        ge=1,
+        description="MySQL 连接池获取连接超时时间（秒）",
+    )
+    mysql_pool_recycle: int = Field(
+        default=1800,
+        ge=1,
+        description="MySQL 连接自动回收秒数（防止服务端 wait_timeout 断开空闲连接）",
+    )
+    mysql_echo: bool = Field(
+        default=False,
+        description="是否输出 SQLAlchemy 执行 SQL 日志（仅调试使用）",
+    )
+
     redis_url: str = Field(
         default="redis://127.0.0.1:26379/0",
         description="Redis 7 连接 URL（v1 单实例部署）",
+    )
+    redis_max_connections: int = Field(
+        default=50,
+        ge=1,
+        description="Redis 异步连接池最大连接数",
+    )
+    redis_socket_timeout: float = Field(
+        default=5.0,
+        gt=0,
+        description="Redis 读写超时时间（秒）",
+    )
+    redis_socket_connect_timeout: float = Field(
+        default=5.0,
+        gt=0,
+        description="Redis 建立连接超时时间（秒）",
     )
 
     # 安全与密钥配置（使用 SecretStr 防止日志或 repr 泄露明文）
     admin_bootstrap_token: SecretStr = Field(
         default=SecretStr(""),
-        description="管理端首次启动引导 Token（见 DEV_SPEC 6.6 / D3）",
+        description="管理端启动引导 Token（见 DEV_SPEC 6.6.1 / D3）",
     )
     fernet_key: SecretStr = Field(
         default=SecretStr(""),
-        description="渠道上游 API Key 对称加密主密钥（见 DEV_SPEC 6.1）",
+        description="渠道上游 API Key 对称加密主密钥（32 字节 URL-safe Base64，见 DEV_SPEC 6.1）",
     )
 
     # 可观测配置
@@ -72,12 +140,37 @@ class Settings(BaseSettings):
         description="额度预冻结凭证 TTL（秒）",
     )
 
+    @field_validator("app_env", mode="before")
+    @classmethod
+    def _normalize_app_env(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
     @field_validator("log_level", mode="before")
     @classmethod
     def _normalize_log_level(cls, value: object) -> object:
         if isinstance(value, str):
             return value.strip().upper()
         return value
+
+    @model_validator(mode="after")
+    def _validate_prod_security_settings(self) -> Self:
+        if self.app_env != "prod":
+            return self
+
+        if not self.admin_bootstrap_token.get_secret_value().strip():
+            raise ValueError("ADMIN_BOOTSTRAP_TOKEN must not be empty when APP_ENV=prod")
+
+        raw_fernet = self.fernet_key.get_secret_value()
+        if not raw_fernet.strip():
+            raise ValueError("FERNET_KEY must not be empty when APP_ENV=prod")
+
+        if not _is_valid_fernet_key(raw_fernet):
+            raise ValueError(
+                "FERNET_KEY must be a valid 32-byte urlsafe-base64 encoded key when APP_ENV=prod"
+            )
+        return self
 
 
 @lru_cache(maxsize=1)
