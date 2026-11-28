@@ -254,26 +254,24 @@ async def test_sdk_close_releases_upstream(stack: Stack) -> None:
     print(f"SDK close {elapsed * 1000:.1f} ms")
 
 
-class SilentStreamEnd(AssertionError):
-    """SDK 将已确认的异常截断视为正常 EOF。"""
-
-
-@pytest.mark.xfail(strict=True, raises=SilentStreamEnd, reason="BUG-1: SDK 静默接受截断的流")
 async def test_sdk_midstream_abort(stack: Stack) -> None:
+    """BUG-1 修复：首包后上游断流时，SDK 迭代必须抛 APIError（而不是把截断当作完整回复）。"""
     await stack.configure(faults={"midstream_abort_prob": 1, "abort_after_tokens": 1})
     stream = await stack.sdk.chat.completions.create(model=MODEL, messages=MESSAGES, stream=True)
+    received = 0
     async with asyncio.timeout(3), stream:
-        await anext(stream.__aiter__())
-        try:
+        with pytest.raises(openai.APIError) as caught:
             async for _ in stream:
-                pass
-        except Exception as exc:
-            assert type(exc).__name__ in {"RemoteProtocolError", "APIConnectionError", "APIError"}
-            return
+                received += 1
+    assert received >= 1  # 断流前的 chunk 已正常到达
+    assert caught.value.message == "The upstream stream was interrupted."
+    assert caught.value.code == "upstream_aborted"
+    assert caught.value.type == "upstream_error"
     assert (await stack.stats())["faults_injected"]["midstream_abort"] == 1
     assert await wait_until(lambda: bool(stack.gw.logs.records))
-    assert vars(stack.gw.logs.records[-1])["outcome"] == "upstream_aborted"
-    raise SilentStreamEnd("SDK iteration ended normally after confirmed upstream abort")
+    record = vars(stack.gw.logs.records[-1])
+    assert record["outcome"] == "upstream_aborted"  # 结果/日志语义不变
+    assert record["status"] == 200
 
 
 async def test_sdk_50_concurrent_streams(stack: Stack) -> None:

@@ -11,8 +11,16 @@
   副本以抽取 ``usage`` 与累计输出文本。非流式直接返回上游 JSON 字节，不改写 ``model``。
   ``[DONE]`` 事件（含结尾空行）之后的字节**一律不转发并丢弃**、也不参与计量（``sse.scan_chunk``），
   因此无论上游字节如何被 TCP 切分，转发内容与计量结果都相同。
-* **首包后断流**：上游中途断开/停滞/协议错误时安全结束客户端流（发送结束帧，不挂起、不重试），
-  ``outcome=upstream_aborted``（协议错误为 ``upstream_error``）。
+* **首包后断流**：上游中途断开/停滞/协议错误时安全结束客户端流（不挂起、不重试），
+  ``outcome=upstream_aborted``（协议错误为 ``upstream_error``）。**SDK 可见的截断**：HTTP 200 与
+  已发出的数据无法撤回，而官方 SDK 对“缺少 ``[DONE]`` 的正常 EOF”不报错，
+  会把被截断的回复当成完整回复。因此结束客户端流之前，先发一个**脱敏**的 SSE 错误事件
+  ``data: {"error":{"message":"The upstream stream was interrupted.","type":"upstream_error",
+  "code":"upstream_aborted"}}\\n\\n``（固定文案，不含上游原文/地址/密钥），
+  **不发 ``[DONE]``**，再正常结束响应；官方 SDK 的流迭代会因此抛出 ``APIError``。
+  已发出的字节若停在事件中间，先补 ``\\n\\n`` 使错误事件独立成帧。
+  客户端已断开时不再尝试写错误事件；写错误事件失败不影响收尾
+  （日志、连接回收、``StreamResult`` 与不发错误事件时完全一致）。
 * **断连语义**：``ProxyResponse`` 自己实现 ASGI ``__call__``，并发监听
   ``http.disconnect``；断开即取消
   代理任务，其 ``finally`` 同步关闭上游连接（不依赖异步生成器的 GC/finalizer，因此关闭是确定性的）。
@@ -55,6 +63,11 @@ from fluxgate.errors import build_error_payload
 logger = logging.getLogger(__name__)
 
 SSE_CONTENT_TYPE = "text/event-stream; charset=utf-8"
+# 首包后上游异常终止时发给客户端的脱敏错误事件（固定文案；不含上游原文/地址/密钥；其后不发 [DONE]）
+UPSTREAM_INTERRUPTED_EVENT = (
+    b'data: {"error":{"message":"The upstream stream was interrupted.",'
+    b'"type":"upstream_error","code":"upstream_aborted"}}\n\n'
+)
 # 客户端在首包前断开时没有任何响应发出，日志中沿用 nginx 的 499 约定
 CLIENT_CLOSED_STATUS = 499
 _UPSTREAM_CLOSE_TIMEOUT_S = 5.0
@@ -269,6 +282,10 @@ class _RunState:
     latency_ms: int | None = None
     finalized: bool = False
     drain_on_finalize: bool = False
+    # 客户端已断开（监听到 http.disconnect / receive 报错 / 写入失败或超时）
+    client_gone: bool = False
+    # 已转发给客户端的字节是否恰好停在 SSE 事件边界（决定错误事件是否需要先补 \n\n）
+    at_boundary: bool = True
 
     def finish(self, outcome: Outcome, status: int, reason: str | None = None) -> None:
         """记录最终结果（幂等：先到先得，之后的取消/断连不会覆盖已确定的结果）。"""
@@ -540,16 +557,36 @@ class ProxyResponse(Response):
         try:
             await self._start_stream(send, state)
             await self._write(send, first)
-            outcome, reason = await self._pump(iterator, parser, meter, send)
+            state.at_boundary = parser.at_event_boundary
+            outcome, reason = await self._pump(iterator, parser, meter, send, state)
             state.finish(outcome, 200, reason)
             # 干净结束时由（不可取消的）收尾任务读完上游剩余字节，使连接可回到池中复用。
             # 不能在可被取消的 work 任务里做：取消若恰好落在 httpcore 的 response_closed 中途，
             # 会留下“既非 IDLE 也非 CLOSED”的泄漏连接，持续占用连接池名额。
             state.drain_on_finalize = outcome is Outcome.COMPLETED
-            await self._end_stream(send)
+            if outcome is not Outcome.COMPLETED:
+                await self._send_interrupted_event(send, state)
+            if not state.client_gone:
+                await self._end_stream(send)
         except _ClientGone:
+            state.client_gone = True
             state.finish(Outcome.CLIENT_DISCONNECTED, 200)
             return
+
+    async def _send_interrupted_event(self, send: Send, state: _RunState) -> None:
+        """首包后上游异常终止：先发脱敏错误事件（不发 [DONE]），让 SDK 能感知截断。
+
+        尽力而为：客户端已断开则跳过；写入失败只标记 ``client_gone``，不改变已确定的 outcome。
+        """
+        if state.client_gone:
+            return
+        payload = UPSTREAM_INTERRUPTED_EVENT
+        if not state.at_boundary:
+            payload = b"\n\n" + payload  # 已转发的字节停在事件中间：先补空行再另起一帧
+        try:
+            await self._write(send, payload)
+        except _ClientGone:
+            state.client_gone = True
 
     async def _read_first_event(
         self, iterator: AsyncIterator[bytes], parser: SSEParser, meter: StreamMeter
@@ -576,6 +613,7 @@ class ProxyResponse(Response):
         parser: SSEParser,
         meter: StreamMeter,
         send: Send,
+        state: _RunState,
     ) -> tuple[Outcome, str | None]:
         """首包之后逐 chunk 原样转发；返回最终 outcome 与（日志用）原因。"""
         while not meter.done:
@@ -595,6 +633,7 @@ class ProxyResponse(Response):
             # [DONE] 之后的字节不转发（见 scan_chunk 的“任意切分点等价”约定）
             if forward:
                 await self._write(send, chunk if forward == len(chunk) else chunk[:forward])
+                state.at_boundary = parser.at_event_boundary
         if meter.done:
             return Outcome.COMPLETED, None
         return Outcome.UPSTREAM_ABORTED, "eof_without_done"
@@ -688,6 +727,7 @@ __all__ = [
     "ProxyResponse",
     "ResultUsageSource",
     "StreamResult",
+    "UPSTREAM_INTERRUPTED_EVENT",
     "classify_exception",
     "log_proxy_result",
     "record_non_stream_output",

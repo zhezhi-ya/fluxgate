@@ -36,13 +36,15 @@ from fluxgate.api.middlewares import (
 )
 from fluxgate.config import Settings
 from fluxgate.core.proxy.adapters import OpenAICompatAdapter
-from fluxgate.core.proxy.safe_network import create_upstream_client, get_pool_stats
+from fluxgate.core.proxy.safe_network import PoolStats, create_upstream_client, get_pool_stats
 from fluxgate.core.proxy.stream_proxy import (
+    UPSTREAM_INTERRUPTED_EVENT,
     Outcome,
     ProxyContext,
     ProxyLimits,
     ProxyResponse,
     StreamResult,
+    _RunState,
 )
 from fluxgate.logging import JsonLogFormatter
 
@@ -147,6 +149,27 @@ def _payload(*, stream: bool, **extra: Any) -> dict[str, Any]:
         "stream": stream,
         **extra,
     }
+
+
+_EMPTY = PoolStats(total=0, idle=0, borrowed=0)
+
+
+def _direct_response(env: Env, *, stream: bool = True, **limit_overrides: Any) -> ProxyResponse:
+    """不经 HTTP 路由、直接驱动 ASGI 的 ProxyResponse（用于注入自定义 send/receive）。"""
+    upstream = OpenAICompatAdapter().build_request(
+        base_url=env.upstream.base_url,
+        api_key=CHANNEL_SECRET,
+        upstream_model="m",
+        payload=_payload(stream=stream),
+    )
+    ctx = ProxyContext("rid", str(uuid.uuid4()), 1, 2, 3, "gpt-x", stream)
+    return ProxyResponse(
+        client=env.upstream_client,
+        upstream=upstream,
+        ctx=ctx,
+        limits=ProxyLimits(3.0, 5.0, 5.0, 1 << 20, 1 << 20, **limit_overrides),
+        on_result=lambda r: _append(env.results, r),
+    )
 
 
 async def _stream_post(
@@ -518,11 +541,77 @@ async def test_mid_stream_upstream_break_ends_client_stream_safely(env: Env, mod
         _stream_post(env, _payload(stream=True), headers or None), timeout=5.0
     )
     assert status == 200
-    assert raw == b"".join(head)  # 已发出的部分原样到达，之后安全结束
+    # 已发出的部分原样到达；随后是脱敏错误事件（让 SDK 感知截断），且没有 [DONE]
+    assert raw == b"".join(head) + UPSTREAM_INTERRUPTED_EVENT
+    assert b"[DONE]" not in raw
     assert time.monotonic() - started < 3.0  # 不挂起
     (result,) = await env.wait_results(1)
     assert result.outcome is Outcome.UPSTREAM_ABORTED
     assert result.status == 200 and result.ttft_ms is not None
+
+
+async def test_interrupted_stream_error_event_is_sanitised_and_well_formed(env: Env) -> None:
+    secret_upstream = b'data: {"error":{"message":"boom sk-leak at 10.1.2.3"}}\n\n'
+    head = make_sse_stream(["a"], done=False, include_usage=False)
+    env.upstream.behavior = Behavior(pieces=[head, secret_upstream], abort_after_pieces=2)
+    _, _, raw = await _stream_post(env, _payload(stream=True))
+    tail = raw[len(head) + len(secret_upstream) :]
+    assert tail == UPSTREAM_INTERRUPTED_EVENT
+    assert json.loads(parse_sse_data(tail)[0]) == {
+        "error": {
+            "message": "The upstream stream was interrupted.",
+            "type": "upstream_error",
+            "code": "upstream_aborted",
+        }
+    }
+
+
+async def test_interrupted_mid_event_gets_a_blank_line_before_the_error_event(env: Env) -> None:
+    head = make_sse_stream(["a"], done=False, include_usage=False)
+    partial = b'data: {"choices":[{"delta":{"con'
+    env.upstream.behavior = Behavior(pieces=[head, partial], abort_after_pieces=2)
+    _, _, raw = await _stream_post(env, _payload(stream=True))
+    assert raw == head + partial + b"\n\n" + UPSTREAM_INTERRUPTED_EVENT
+    (result,) = await env.wait_results(1)
+    assert result.outcome is Outcome.UPSTREAM_ABORTED
+
+
+async def test_error_event_write_failure_does_not_change_result_or_release(env: Env) -> None:
+    head = make_sse_stream(["a"], done=False, include_usage=False)
+    env.upstream.behavior = Behavior(pieces=[head], abort_after_pieces=1)
+    response = _direct_response(env)
+    sent: list[dict[str, Any]] = []
+    attempts = 0
+
+    async def receive() -> dict[str, Any]:
+        await asyncio.Event().wait()
+        return {}
+
+    async def send(message: dict[str, Any]) -> None:
+        nonlocal attempts
+        if message.get("body") == UPSTREAM_INTERRUPTED_EVENT:
+            attempts += 1
+            raise OSError("client gone")
+        sent.append(message)
+
+    await response({"type": "http", "state": {}}, receive, send)  # type: ignore[arg-type]
+    (result,) = await env.wait_results(1)
+    assert attempts == 1
+    assert result.outcome is Outcome.UPSTREAM_ABORTED and result.status == 200  # 与不发事件时一致
+    assert not [m for m in sent if m.get("more_body") is False]  # 客户端已走：不再尝试结束帧
+    assert await wait_until(lambda: (get_pool_stats(env.upstream_client) or _EMPTY).borrowed == 0)
+
+
+async def test_error_event_is_not_attempted_when_client_is_already_gone(env: Env) -> None:
+    state = _RunState(t0=time.monotonic())
+    state.client_gone = True
+    sent: list[dict[str, Any]] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    await _direct_response(env)._send_interrupted_event(send, state)  # type: ignore[arg-type]  # noqa: SLF001
+    assert sent == []
 
 
 async def test_oversized_sse_line_after_first_event_ends_stream_as_upstream_error(
@@ -531,7 +620,7 @@ async def test_oversized_sse_line_after_first_event_ends_stream_as_upstream_erro
     first = make_sse_stream(["a"], done=False, include_usage=False)
     env.upstream.behavior = Behavior(pieces=[first, b"data: " + b"x" * 5000])
     status, _, raw = await _stream_post(env, _payload(stream=True), {"x-test-max-line": "2048"})
-    assert status == 200 and raw == first  # 超限数据不转发
+    assert status == 200 and raw == first + UPSTREAM_INTERRUPTED_EVENT  # 超限数据不转发
     (result,) = await env.wait_results(1)
     assert result.outcome is Outcome.UPSTREAM_ERROR
 
