@@ -501,6 +501,28 @@ async def test_oversized_first_line_is_502(env: Env) -> None:
     assert resp.status_code == 502
 
 
+@pytest.mark.parametrize(
+    "line", [b": keep-alive\n\n", b"event: ping\n\n", b"id: 7\n", b"retry: 1000\n\n"]
+)
+async def test_endless_noise_before_first_event_is_a_502_within_the_cap(
+    env: Env, line: bytes
+) -> None:
+    """严重-1：上游只发无限注释/ping 行时，网关在缓冲上限内返回 502 并关闭上游。"""
+    env.upstream.behavior = Behavior(endless_event=line * 64)
+    started = time.monotonic()
+    resp = await env.client.post(
+        "/proxy",
+        json=_payload(stream=True),
+        headers={"x-test-max-line": "2048", "x-test-timeout-ms": "20000"},
+    )
+    assert resp.status_code == 502
+    assert time.monotonic() - started < 5.0  # 远小于首包超时：由缓冲上限而非超时终止
+    assert resp.json()["error"]["code"] == "upstream_error"
+    assert await env.upstream.wait_disconnect(2.0)  # 超限即关闭上游连接
+    (result,) = await env.wait_results(1)
+    assert result.outcome is Outcome.UPSTREAM_ERROR and result.status == 502
+
+
 # --------------------------------------------------------------------------- 断连
 
 

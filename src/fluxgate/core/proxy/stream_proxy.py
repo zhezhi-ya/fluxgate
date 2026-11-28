@@ -119,6 +119,15 @@ class ProxyLimits:
     max_sse_line_bytes: int
     max_response_bytes: int
     drain_timeout_s: float = 1.0
+    client_write_timeout_s: float = 60.0
+
+    @property
+    def first_event_buffer_limit(self) -> int:
+        """首个数据事件之前允许缓冲的上游字节上限（防止只发注释/心跳行的上游撑爆内存）。
+
+        合法的首个事件至多 ``max_sse_line_bytes``，再留一倍余量给前置注释/心跳行。
+        """
+        return min(self.max_response_bytes, 2 * self.max_sse_line_bytes)
 
     @classmethod
     def from_settings(cls, settings: Settings, *, channel_timeout_ms: int) -> "ProxyLimits":
@@ -542,6 +551,7 @@ class ProxyResponse(Response):
         self, iterator: AsyncIterator[bytes], parser: SSEParser, meter: StreamMeter
     ) -> bytes:
         buffered = bytearray()
+        limit = self._limits.first_event_buffer_limit
         while True:
             try:
                 chunk = await anext(iterator)
@@ -552,6 +562,10 @@ class ProxyResponse(Response):
                 meter.on_event(event)
             if meter.data_events > 0:
                 return bytes(buffered)
+            # 首个数据事件之前只有注释/心跳/非 data 字段：SSEParser 不会累积它们，必须自行设上限，
+            # 否则恶意或故障上游持续刷 ``: keep-alive`` 可在首包超时窗口内撑爆网关内存
+            if len(buffered) > limit:
+                raise SSEProtocolError("SSE pre-first-event buffer exceeded the limit")
 
     async def _pump(
         self,
