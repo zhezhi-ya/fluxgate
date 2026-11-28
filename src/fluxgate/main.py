@@ -15,7 +15,9 @@ from fluxgate.api.middlewares import (
 )
 from fluxgate.api.middlewares.admin_audit import AdminAuditMiddleware
 from fluxgate.api.ops import router as ops_router
+from fluxgate.api.v1 import router as v1_router
 from fluxgate.config import get_settings
+from fluxgate.core.proxy.safe_network import create_upstream_client
 from fluxgate.logging import setup_logging
 from fluxgate.storage.mysql.session import close_mysql, init_mysql
 from fluxgate.storage.redis.client import close_redis, init_redis
@@ -31,13 +33,16 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
 
     mysql_engine, mysql_sessionmaker = init_mysql(settings)
     redis_client = init_redis(settings)
+    upstream_client = create_upstream_client(settings)
     application.state.mysql_engine = mysql_engine
     application.state.mysql_sessionmaker = mysql_sessionmaker
     application.state.redis = redis_client
+    application.state.upstream_client = upstream_client
 
     try:
         yield
     finally:
+        await upstream_client.aclose()
         await close_redis(redis_client)
         await close_mysql(mysql_engine)
 
@@ -63,13 +68,17 @@ def create_app() -> FastAPI:
     application.add_middleware(UnhandledErrorMiddleware)
     # 位于 Audit 之内、Unhandled 之外：413 也会被审计并带 X-Request-ID
     application.add_middleware(
-        RequestBodyLimitMiddleware, max_bytes=settings.max_request_body_bytes
+        RequestBodyLimitMiddleware,
+        max_bytes=settings.max_request_body_bytes,
+        # 数据面 /v1/* 使用独立的（更大的）chat 请求体上限，管理端仍为 max_request_body_bytes
+        prefix_limits={"/v1": settings.max_chat_body_bytes},
     )
     application.add_middleware(AdminAuditMiddleware)
     application.add_middleware(TraceMiddleware)
 
     application.include_router(ops_router)
     application.include_router(admin_router)
+    application.include_router(v1_router)
     return application
 
 
