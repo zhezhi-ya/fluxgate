@@ -99,6 +99,22 @@ class MockFaultConfig(BaseModel):
     def _no_bool_numbers(cls, value: object) -> object:
         return _reject_bool_for_number(value)
 
+    @model_validator(mode="after")
+    def _validate_probability_sum(self) -> "MockFaultConfig":
+        """四类故障按单个随机数的累加区间互斥选取：概率之和超过 1 会让靠后的故障静默失效。"""
+        total = (
+            self.rate_limit_prob
+            + self.server_error_prob
+            + self.timeout_prob
+            + self.midstream_abort_prob
+        )
+        if total > 1.0 + 1e-9:
+            raise ValueError(
+                "rate_limit_prob + server_error_prob + timeout_prob + midstream_abort_prob "
+                f"must be <= 1.0, got {total:.6g}"
+            )
+        return self
+
 
 class MockConfig(BaseModel):
     """Mock LLM 运行期配置（对应 ``/mock/config`` 与 ``X-Mock-Config``）。"""

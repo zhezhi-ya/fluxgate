@@ -40,6 +40,25 @@ class MidstreamAbortError(RuntimeError):
     """主动中断已开始的 SSE 流以触发底层传输层强制关闭（不发送 chunked 终止块与 [DONE]）。"""
 
 
+class _ExpectedAbortLogFilter(logging.Filter):
+    """丢弃 ``midstream_abort`` 故障注入产生的、预期内的 uvicorn 异常堆栈日志。
+
+    abort 必须靠“异常逃出 ASGI 应用”让 uvicorn 直接关闭 TCP（吞掉异常会发出 chunked 终止块，
+    就不再是真实断流），但 uvicorn 会为每次这样的异常打印完整 ERROR 堆栈；高频故障注入压测时
+    会刷屏。其他任何异常的日志不受影响。
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        exc = record.exc_info[1] if record.exc_info else None
+        return not isinstance(exc, MidstreamAbortError)
+
+
+def _install_expected_abort_filter() -> None:
+    target = logging.getLogger("uvicorn.error")
+    if not any(isinstance(f, _ExpectedAbortLogFilter) for f in target.filters):
+        target.addFilter(_ExpectedAbortLogFilter())
+
+
 def build_openai_error(
     message: str,
     *,
@@ -361,10 +380,12 @@ def _register_exception_handlers(application: FastAPI) -> None:
         )
 
     @application.exception_handler(Exception)
-    async def _handle_unexpected_exception(request: Request, _exc: Exception) -> JSONResponse:
-        logger.exception(
-            "Unhandled exception in mock_upstream on %s %s", request.method, request.url.path
-        )
+    async def _handle_unexpected_exception(request: Request, exc: Exception) -> JSONResponse:
+        if not isinstance(exc, MidstreamAbortError):
+            logger.exception(
+                "Unhandled exception in mock_upstream on %s %s", request.method, request.url.path
+            )
+        # MidstreamAbortError 是故障注入的预期结果（响应早已开始，这个 500 不会真正发出），不打堆栈
         return JSONResponse(
             status_code=500,
             content=build_openai_error(
@@ -380,6 +401,7 @@ def create_app(environ: Mapping[str, str] | None = None) -> FastAPI:
     initial_config = load_config_from_env(environ)
     engine = MockEngine(initial_config)
     stats = MockStats()
+    _install_expected_abort_filter()
 
     application = FastAPI(
         title="FluxGate Mock LLM Upstream",

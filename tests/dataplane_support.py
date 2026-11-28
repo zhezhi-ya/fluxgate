@@ -44,6 +44,7 @@ def make_chunk(
     return {
         "id": "chatcmpl-mock-1",
         "object": "chat.completion.chunk",
+        "created": 1700000000,
         "model": model,
         "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
     }
@@ -73,6 +74,7 @@ def make_sse_stream(
             {
                 "id": "chatcmpl-mock-1",
                 "object": "chat.completion.chunk",
+                "created": 1700000000,
                 "model": model,
                 "choices": [],
                 "usage": {

@@ -70,15 +70,15 @@ def test_fault_probabilities_enforce_zero_to_one_and_reject_bool_inf_nan(
         MockFaultConfig.model_validate({field_name: bad_prob})
 
 
+@pytest.mark.parametrize(
+    "field_name",
+    ["rate_limit_prob", "server_error_prob", "timeout_prob", "midstream_abort_prob"],
+)
 @pytest.mark.parametrize("valid_prob", [0.0, 0.25, 0.5, 1.0])
-def test_fault_probabilities_accept_boundaries(valid_prob: float) -> None:
-    cfg = MockFaultConfig(
-        rate_limit_prob=valid_prob,
-        server_error_prob=valid_prob,
-        timeout_prob=valid_prob,
-        midstream_abort_prob=valid_prob,
-    )
-    assert cfg.rate_limit_prob == valid_prob
+def test_fault_probabilities_accept_boundaries(field_name: str, valid_prob: float) -> None:
+    # 四项概率互斥累加、总和须 <= 1：边界值逐项验证（总和约束见 test_mock_hardening.py）
+    cfg = MockFaultConfig.model_validate({field_name: valid_prob})
+    assert getattr(cfg, field_name) == valid_prob
 
 
 @pytest.mark.parametrize(
