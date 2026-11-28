@@ -127,10 +127,29 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
-    # TODO(M2): 实现 mock_upstream/app.py 后启用
-    command: ["uvicorn", "mock_upstream.app:app", "--host", "0.0.0.0", "--port", "8001"]
+    command: ["python", "-m", "mock_upstream"]
+    environment:
+      MOCK_HOST: "0.0.0.0"
+      MOCK_PORT: "8001"
+      MOCK_FIRST_TOKEN_DELAY_MS: ${MOCK_FIRST_TOKEN_DELAY_MS:-50}
+      MOCK_FIRST_TOKEN_JITTER_MS: ${MOCK_FIRST_TOKEN_JITTER_MS:-0}
+      MOCK_TOKENS_PER_SECOND: ${MOCK_TOKENS_PER_SECOND:-200}
+      MOCK_OUTPUT_TOKENS: ${MOCK_OUTPUT_TOKENS:-20}
+      MOCK_INCLUDE_USAGE: ${MOCK_INCLUDE_USAGE:-true}
     ports:
       - "${MOCK_UPSTREAM_HOST_PORT:-18001}:8001"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/healthz', timeout=3)",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
 
 volumes:
   mysql_data:

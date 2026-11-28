@@ -16,6 +16,7 @@ RUN uv venv /app/.venv
 
 COPY pyproject.toml README.md ./
 COPY src ./src
+COPY mock_upstream ./mock_upstream
 
 RUN uv pip install --python /app/.venv/bin/python --no-cache-dir .
 

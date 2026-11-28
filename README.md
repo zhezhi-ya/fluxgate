@@ -72,6 +72,78 @@ curl http://127.0.0.1:8000/readyz
 # {"status":"ok","checks":{"mysql":"ok","redis":"ok"}}
 ```
 
+### 4. Mock LLM 上游沙箱（`mock_upstream`）
+
+`mock_upstream` 是兼容 OpenAI Chat Completions（同步与 SSE 流式）的独立测试与压测上游服务，无需 MySQL / Redis 即可单独运行（详见 `DEV_SPEC.md` 第 6.7.1 节）。
+
+#### 启动方式
+
+```powershell
+# 本地启动（默认监听 MOCK_HOST=0.0.0.0、MOCK_PORT=8001；可通过 MOCK_* 环境变量指定启动默认值）
+$env:MOCK_PORT = "8001"
+python -m mock_upstream
+
+# 或通过 Docker Compose 启动（app profile，含 /healthz 健康检查）
+docker compose --profile app up -d --wait mock_upstream
+```
+
+#### 运行期配置与单请求覆盖
+
+```powershell
+# 查询与整体更新全局配置
+curl http://127.0.0.1:8001/mock/config
+
+curl -X PUT http://127.0.0.1:8001/mock/config `
+  -H "Content-Type: application/json" `
+  -d '{
+    "first_token_delay_ms": 50,
+    "first_token_jitter_ms": 10,
+    "tokens_per_second": 200,
+    "output_tokens": 20,
+    "output_text": null,
+    "include_usage": true,
+    "faults": {
+      "rate_limit_prob": 0.0,
+      "server_error_prob": 0.0,
+      "timeout_prob": 0.0,
+      "midstream_abort_prob": 0.0,
+      "abort_after_tokens": 5,
+      "timeout_hold_ms": 60000
+    },
+    "seed": 42
+  }'
+```
+
+支持通过请求头 `X-Mock-Config`（同结构 JSON，优先级高于全局配置与 `MOCK_*` 环境变量）对单次请求做配置或故障覆盖：
+
+```powershell
+# 流式对话 + 请求返回 usage 块
+curl -N http://127.0.0.1:8001/v1/chat/completions `
+  -H "Content-Type: application/json" `
+  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hello fluxgate"}],"stream":true,"stream_options":{"include_usage":true}}'
+
+# 单请求注入 429 限流（返回 Retry-After: 1）或中途断流（发完 3 个 token 后强制断开 TCP 且不发 [DONE]）
+curl -i http://127.0.0.1:8001/v1/chat/completions `
+  -H "Content-Type: application/json" `
+  -H 'X-Mock-Config: {"faults":{"rate_limit_prob":1.0}}' `
+  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"ping"}]}'
+
+curl -N http://127.0.0.1:8001/v1/chat/completions `
+  -H "Content-Type: application/json" `
+  -H 'X-Mock-Config: {"faults":{"midstream_abort_prob":1.0,"abort_after_tokens":3}}' `
+  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"stream abort"}],"stream":true}'
+```
+
+#### 统计观测与重置
+
+```powershell
+# 查看累计请求、在途活跃流、客户端断连计数、故障注入统计与最近一次请求（Authorization 自动脱敏为末 4 位）
+curl http://127.0.0.1:8001/mock/stats
+
+# 清零统计并按当前 seed 重置随机数序列
+curl -X POST http://127.0.0.1:8001/mock/reset
+```
+
 ---
 
 ## 代码检查与测试
@@ -84,7 +156,7 @@ ruff check .
 ruff format --check .
 
 # 静态类型检查（strict 模式）
-mypy src tests
+mypy src tests mock_upstream
 
 # 运行单元测试（无需启动 Docker 依赖）
 pytest -m "not integration and not e2e"
