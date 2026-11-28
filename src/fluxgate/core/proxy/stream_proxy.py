@@ -9,6 +9,8 @@
 * **透传保真**：逐 chunk 按上游字节原样转发（不重新序列化 JSON）；
   ``SSEParser``/``StreamMeter`` 只处理
   副本以抽取 ``usage`` 与累计输出文本。非流式直接返回上游 JSON 字节，不改写 ``model``。
+  ``[DONE]`` 事件（含结尾空行）之后的字节**一律不转发并丢弃**、也不参与计量（``sse.scan_chunk``），
+  因此无论上游字节如何被 TCP 切分，转发内容与计量结果都相同。
 * **首包后断流**：上游中途断开/停滞/协议错误时安全结束客户端流（发送结束帧，不挂起、不重试），
   ``outcome=upstream_aborted``（协议错误为 ``upstream_error``）。
 * **断连语义**：``ProxyResponse`` 自己实现 ASGI ``__call__``，并发监听
@@ -46,6 +48,7 @@ from fluxgate.core.proxy.sse import (
     UpstreamEventError,
     Usage,
     extract_usage,
+    scan_chunk,
 )
 from fluxgate.errors import build_error_payload
 
@@ -558,9 +561,8 @@ class ProxyResponse(Response):
                 chunk = await anext(iterator)
             except StopAsyncIteration:
                 raise bad_gateway("empty_stream") from None
-            buffered += chunk
-            for event in parser.feed(chunk):
-                meter.on_event(event)
+            forward = scan_chunk(parser, meter, chunk)
+            buffered += chunk if forward == len(chunk) else chunk[:forward]
             if meter.data_events > 0:
                 return bytes(buffered)
             # 首个数据事件之前只有注释/心跳/非 data 字段：SSEParser 不会累积它们，必须自行设上限，
@@ -587,11 +589,12 @@ class ProxyResponse(Response):
             except httpx.HTTPError:
                 return Outcome.UPSTREAM_ABORTED, "upstream_disconnected"
             try:
-                for event in parser.feed(chunk):
-                    meter.on_event(event)
+                forward = scan_chunk(parser, meter, chunk)
             except (SSEProtocolError, UpstreamEventError):
                 return Outcome.UPSTREAM_ERROR, "protocol_error"
-            await self._write(send, chunk)
+            # [DONE] 之后的字节不转发（见 scan_chunk 的“任意切分点等价”约定）
+            if forward:
+                await self._write(send, chunk if forward == len(chunk) else chunk[:forward])
         if meter.done:
             return Outcome.COMPLETED, None
         return Outcome.UPSTREAM_ABORTED, "eof_without_done"

@@ -11,6 +11,7 @@
 
 import json
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -27,9 +28,14 @@ class SSEProtocolError(Exception):
 
 @dataclass(slots=True, frozen=True)
 class SSEEvent:
-    """一个已完整分发的 SSE 事件（仅包含带 ``data`` 字段的事件；纯注释/空事件不产出）。"""
+    """一个已完整分发的 SSE 事件（仅包含带 ``data`` 字段的事件；纯注释/空事件不产出）。
+
+    ``end_offset`` 是该事件结束位置（含结尾空行）相对于**本次 feed 的 chunk 起点**的字节偏移
+    （事件在更早的 chunk 里就已结束时为 0）。代理用它在 ``[DONE]`` 处精确截断转发。
+    """
 
     data: str
+    end_offset: int = 0
 
 
 class SSEParser:
@@ -42,11 +48,25 @@ class SSEParser:
         self._buf = bytearray()
         self._data_lines: list[bytes] = []
         self._event_bytes = 0
+        self._in_event = False
+
+    @property
+    def at_event_boundary(self) -> bool:
+        """已喂入的字节是否恰好结束在事件边界（无半行、无未结束的事件）。"""
+        return not self._buf and not self._in_event
 
     def feed(self, chunk: bytes) -> list[SSEEvent]:
         """喂入一段上游字节，返回其中新完成的事件。"""
+        return list(self.iter_events(chunk))
+
+    def iter_events(self, chunk: bytes) -> Iterator[SSEEvent]:
+        """惰性版 ``feed``：每完成一个事件就产出一个，消费者可在任意事件后停止。
+
+        中途停止（如遇到 ``[DONE]``）后解析器状态不再可用，也不会再解析 chunk 余下的字节
+        （因此 ``[DONE]`` 之后的任何内容——包括畸形/超长行——都不会引发协议错误）。
+        """
+        base = len(self._buf)
         self._buf.extend(chunk)
-        events: list[SSEEvent] = []
         pos = 0
         while True:
             match = _LINE_END.search(self._buf, pos)
@@ -59,25 +79,26 @@ class SSEParser:
             pos = match.end()
             if len(line) > self._max:
                 raise SSEProtocolError("SSE line exceeds the configured limit")
-            event = self._handle_line(line)
-            if event is not None:
-                events.append(event)
+            data = self._handle_line(line)
+            if data is not None:
+                yield SSEEvent(data=data, end_offset=max(pos - base, 0))
         if pos:
             del self._buf[:pos]
         if len(self._buf) > self._max:
             raise SSEProtocolError("SSE line exceeds the configured limit")
-        return events
 
-    def _handle_line(self, line: bytes) -> SSEEvent | None:
+    def _handle_line(self, line: bytes) -> str | None:
         if not line:
+            self._in_event = False
             if not self._data_lines:
                 return None
             data = b"\n".join(self._data_lines)
             self._data_lines = []
             self._event_bytes = 0
-            return SSEEvent(data=data.decode("utf-8", errors="replace"))
+            return data.decode("utf-8", errors="replace")
         if line.startswith(b":"):
             return None
+        self._in_event = True
         name, sep, value = line.partition(b":")
         if name != b"data":
             return None  # event / id / retry 等字段与计量无关
@@ -152,6 +173,8 @@ class StreamMeter:
             self._retained += len(content)
 
     def on_event(self, event: SSEEvent) -> None:
+        if self.done:  # [DONE] 之后的事件一律忽略：计量结果与 TCP 分包无关（任意切分点等价）
+            return
         self.data_events += 1
         data = event.data.strip()
         if data == "[DONE]":
@@ -180,6 +203,20 @@ class StreamMeter:
                 self.add_text(content)
 
 
+def scan_chunk(parser: SSEParser, meter: StreamMeter, chunk: bytes) -> int:
+    """把 ``chunk`` 喂给解析器与计量器，返回其中**应转发给客户端**的字节数。
+
+    约定（保证“任意切分点等价”）：``[DONE]`` 事件（含其结尾空行）之后的字节一律**不转发并丢弃**，
+    且不参与计量/解析——无论它们与 ``[DONE]`` 处在同一个 chunk，还是被 TCP 切到后续 chunk
+    （后续 chunk 根本不会再被读取）。因此同一份上游字节流在任意切分下，转发内容与计量结果都相同。
+    """
+    for event in parser.iter_events(chunk):
+        meter.on_event(event)
+        if meter.done:
+            return min(event.end_offset, len(chunk))
+    return len(chunk)
+
+
 __all__ = [
     "OUTPUT_TEXT_RETAIN_LIMIT",
     "SSEEvent",
@@ -189,4 +226,5 @@ __all__ = [
     "Usage",
     "UpstreamEventError",
     "extract_usage",
+    "scan_chunk",
 ]

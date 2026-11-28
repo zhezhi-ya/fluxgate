@@ -11,6 +11,7 @@ from fluxgate.core.proxy.sse import (
     StreamMeter,
     UpstreamEventError,
     extract_usage,
+    scan_chunk,
 )
 
 pytestmark = pytest.mark.unit
@@ -132,3 +133,104 @@ def test_test_helper_matches_reference_parser() -> None:
     raw = make_sse_stream(["a", "b"], comment_heartbeat=True)
     assert [e.data for e in SSEParser(1 << 20).feed(raw)] == parse_sse_data(raw)
     assert json.loads(parse_sse_data(raw)[1])["choices"][0]["delta"]["content"] == "a"
+
+
+# ------------------------------------------------------------------ 一般-3：[DONE] 之后的字节
+
+LATE_EVENT = (
+    b'data: {"id":"x","choices":[{"delta":{"content":"LATE"}}],'
+    b'"usage":{"prompt_tokens":99,"completion_tokens":99,"total_tokens":198}}\n\n'
+)
+TRAILING = {
+    "json-event": LATE_EVENT,
+    "comment": b": trailing comment\n\n",
+    "oversized-line": b"data: " + b"x" * 5000 + b"\n\n",
+    "unterminated-garbage": b"garbage without any newline",
+}
+DONE_MAX_LINE = 2048
+
+
+def _simulate_pump(chunks: list[bytes]) -> tuple[bytes, StreamMeter]:
+    """与 ``_pump`` 相同的循环：转发 scan_chunk 返回的字节，``done`` 后不再读取后续 chunk。"""
+    parser, meter, forwarded = SSEParser(DONE_MAX_LINE), StreamMeter(), bytearray()
+    for chunk in chunks:
+        if meter.done:
+            break
+        forwarded += chunk[: scan_chunk(parser, meter, chunk)]
+    return bytes(forwarded), meter
+
+
+def _assert_metered_like_a_clean_stream(meter: StreamMeter) -> None:
+    assert meter.done and meter.usage is not None
+    assert (meter.usage.prompt_tokens, meter.usage.completion_tokens) == (7, 2)  # 未被 LATE 覆盖
+    assert meter.output_text == "ab" and meter.output_text_len == 2
+
+
+@pytest.mark.parametrize("crlf", [False, True], ids=["lf", "crlf"])
+@pytest.mark.parametrize("trailing", TRAILING.values(), ids=TRAILING.keys())
+def test_bytes_after_done_are_dropped_whatever_the_chunking(trailing: bytes, crlf: bool) -> None:
+    stream = make_sse_stream(["a", "b"], prompt_tokens=7)
+    if crlf:
+        stream = stream.replace(b"\n", b"\r\n")
+        trailing = trailing.replace(b"\n", b"\r\n")
+    raw = stream + trailing
+
+    forwarded, meter = _simulate_pump([raw])  # 同一个 chunk
+    assert forwarded == stream  # [DONE] 之后一律不转发
+    _assert_metered_like_a_clean_stream(meter)
+
+    for cut in range(1, len(raw)):  # 任意切分点（含 CRLF 中间、尾随垃圾中间）
+        forwarded, meter = _simulate_pump([raw[:cut], raw[cut:]])
+        assert forwarded == stream, cut
+        _assert_metered_like_a_clean_stream(meter)
+
+
+def test_meter_ignores_every_event_after_done() -> None:
+    meter = StreamMeter()
+    raw = make_sse_stream(["a", "b"], prompt_tokens=7) + LATE_EVENT + b"data: [DONE]\n\n"
+    for event in SSEParser(1 << 20).feed(raw):
+        meter.on_event(event)  # 即使调用方把 [DONE] 之后的事件也喂进来
+    _assert_metered_like_a_clean_stream(meter)
+    assert (
+        meter.data_events == 6
+    )  # role + 2 tokens + finish + usage + [DONE]（不含 LATE 与第二个 [DONE]）
+
+
+def test_event_end_offsets_are_relative_to_the_fed_chunk() -> None:
+    parser = SSEParser(1024)
+    first = parser.feed(b"data: a\n\ndata: b\r\n\r\ndata: c")
+    assert [(e.data, e.end_offset) for e in first] == [("a", 9), ("b", 20)]
+    second = parser.feed(b"\n\n")  # 事件 c 在本 chunk 结束
+    assert [(e.data, e.end_offset) for e in second] == [("c", 2)]
+    parser = SSEParser(1024)
+    assert parser.feed(b"data: x\r\n\r") == []  # 孤立 \r 等待下一字节
+    (event,) = parser.feed(b"\nrest")
+    assert (event.data, event.end_offset) == ("x", 1)
+
+
+def test_iter_events_is_lazy_and_never_parses_past_a_consumer_stop() -> None:
+    parser = SSEParser(64)
+    chunk = b"data: [DONE]\n\n" + b"data: " + b"x" * 500 + b"\n\n"  # 第二行超长
+    iterator = parser.iter_events(chunk)
+    assert next(iterator).data == "[DONE]"  # 停在这里：超长行不会被解析 -> 不抛协议错误
+    with pytest.raises(SSEProtocolError):
+        SSEParser(64).feed(chunk)  # 对比：eager 的 feed 会处理整个 chunk
+
+
+def test_parser_reports_event_boundaries() -> None:
+    parser = SSEParser(1024)
+    assert parser.at_event_boundary
+    parser.feed(b'data: {"a":1}\n\n')
+    assert parser.at_event_boundary
+    parser.feed(b": heartbeat\n\n")
+    assert parser.at_event_boundary
+    parser.feed(b"data: partial")  # 半行
+    assert not parser.at_event_boundary
+    parser.feed(b"\n")  # 行完整但事件未结束
+    assert not parser.at_event_boundary
+    parser.feed(b"\n")
+    assert parser.at_event_boundary
+    parser.feed(b"event: ping\n")  # 非 data 字段也属于未结束事件
+    assert not parser.at_event_boundary
+    parser.feed(b"\n")
+    assert parser.at_event_boundary

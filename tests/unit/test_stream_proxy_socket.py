@@ -266,6 +266,26 @@ async def test_stream_is_forwarded_byte_for_byte_whatever_the_chunking(
     assert result.output_text_len == len("".join(TOKENS))
 
 
+@pytest.mark.parametrize("piece_size", [1, 7, 61, 100_000])
+async def test_bytes_after_done_are_neither_forwarded_nor_metered_whatever_the_split(
+    env: Env, piece_size: int
+) -> None:
+    """一般-3：[DONE] 之后的尾随事件不论与 [DONE] 同包还是分包，转发与计量结果都一致。"""
+    stream = make_sse_stream(TOKENS)
+    late = (
+        b'data: {"choices":[{"delta":{"content":"LATE"}}],'
+        b'"usage":{"prompt_tokens":99,"completion_tokens":99}}\n\n'
+    )
+    env.upstream.behavior = Behavior(pieces=split_every(stream + late, piece_size))
+    status, _, raw = await _stream_post(env, _payload(stream=True))
+    assert status == 200 and raw == stream  # 尾随字节被丢弃
+    (result,) = await env.wait_results(1)
+    assert result.outcome is Outcome.COMPLETED
+    assert result.usage is not None
+    assert (result.usage.prompt_tokens, result.usage.completion_tokens) == (7, len(TOKENS))
+    assert result.output_text == "".join(TOKENS)
+
+
 async def test_stream_forces_include_usage_and_drops_other_stream_options(env: Env) -> None:
     env.upstream.behavior = Behavior(pieces=[make_sse_stream(["a"])])
     await _stream_post(
