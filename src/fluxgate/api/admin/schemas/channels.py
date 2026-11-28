@@ -17,7 +17,7 @@ from pydantic import (
 
 from fluxgate.config import get_settings
 from fluxgate.core.model_names import MODEL_NAME_MAX_LENGTH, validate_model_name
-from fluxgate.core.proxy.url_policy import validate_upstream_host
+from fluxgate.core.proxy.url_policy import normalize_host_to_ascii, validate_upstream_host
 from fluxgate.storage.mysql.models import ChannelModel, UpstreamChannel
 
 MAX_CHANNEL_NAME_LENGTH = 128
@@ -68,10 +68,21 @@ def normalize_http_base_url(value: str, *, allow_private: bool | None = None) ->
         raise ValueError("base_url path must not contain '..' segments")
     if allow_private is None:
         allow_private = get_settings().allow_private_upstream_urls
-    validate_upstream_host(parts.hostname, allow_private=allow_private)
+    # 与连接时校验使用同一套归一化与策略函数（validate_upstream_host 内部也会归一化）。
+    # 非 ASCII 主机名（含全角句号 ``。``）先 IDNA 归一化再校验，并以 ASCII 形式入库：
+    # 否则 urlsplit 不会还原 ``169。254。169。254``，而 httpx 实际连接时会，二者不一致。
+    host = parts.hostname
+    ascii_host = normalize_host_to_ascii(host)
+    validate_upstream_host(ascii_host, allow_private=allow_private)
 
+    netloc = parts.netloc
+    if not host.isascii():
+        port = parts.port
+        netloc = f"[{ascii_host}]" if ":" in ascii_host else ascii_host
+        if port is not None:
+            netloc = f"{netloc}:{port}"
     cleaned_path = parts.path.rstrip("/")
-    normalized = urlunsplit((scheme, parts.netloc, cleaned_path, "", ""))
+    normalized = urlunsplit((scheme, netloc, cleaned_path, "", ""))
     if len(normalized) > MAX_BASE_URL_LENGTH:
         raise ValueError(f"base_url must be at most {MAX_BASE_URL_LENGTH} characters")
     return normalized
