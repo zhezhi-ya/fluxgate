@@ -13,6 +13,8 @@
 ``Settings.max_request_body_bytes``（默认 1 MiB）。
 """
 
+from collections.abc import Mapping
+
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -46,20 +48,44 @@ def _declared_content_length(scope: Scope) -> int | None:
 class RequestBodyLimitMiddleware:
     """拒绝超过 ``max_bytes`` 的请求体（既检查 Content-Length，也对流式分块累计计数）。"""
 
-    def __init__(self, app: ASGIApp, max_bytes: int) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        max_bytes: int,
+        *,
+        prefix_limits: Mapping[str, int] | None = None,
+    ) -> None:
+        """``prefix_limits`` 为 ``{路径前缀: 上限}``：路径等于前缀或以 ``前缀/`` 开头时用该上限。
+
+        例如数据面 ``{"/v1": max_chat_body_bytes}``；其余路径沿用 ``max_bytes``。
+        """
         if max_bytes < 1:
             raise ValueError("max_bytes must be >= 1")
+        resolved: dict[str, int] = {}
+        for prefix, limit in (prefix_limits or {}).items():
+            if limit < 1:
+                raise ValueError("prefix limit must be >= 1")
+            resolved[prefix.rstrip("/")] = limit
         self.app = app
         self.max_bytes = max_bytes
+        self.prefix_limits = resolved
+
+    def limit_for_path(self, path: str) -> int:
+        """返回该请求路径适用的请求体上限（字节）。"""
+        for prefix, limit in self.prefix_limits.items():
+            if path == prefix or path.startswith(prefix + "/"):
+                return limit
+        return self.max_bytes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
+        limit = self.limit_for_path(str(scope.get("path", "")))
         declared = _declared_content_length(scope)
-        if declared is not None and declared > self.max_bytes:
-            await self._reject(scope, receive, send)
+        if declared is not None and declared > limit:
+            await self._reject(limit, scope, receive, send)
             return
 
         received = 0
@@ -70,8 +96,8 @@ class RequestBodyLimitMiddleware:
             message = await receive()
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
-                if received > self.max_bytes:
-                    raise RequestEntityTooLargeError(self.max_bytes)
+                if received > limit:
+                    raise RequestEntityTooLargeError(limit)
             return message
 
         async def tracked_send(message: Message) -> None:
@@ -85,13 +111,14 @@ class RequestBodyLimitMiddleware:
         except RequestEntityTooLargeError:
             if response_started:
                 raise
-            await self._reject(scope, receive, send)
+            await self._reject(limit, scope, receive, send)
 
-    async def _reject(self, scope: Scope, receive: Receive, send: Send) -> None:
+    @staticmethod
+    async def _reject(limit: int, scope: Scope, receive: Receive, send: Send) -> None:
         response = JSONResponse(
             status_code=413,
             content=build_error_payload(
-                f"Request body too large; the maximum allowed size is {self.max_bytes} bytes",
+                f"Request body too large; the maximum allowed size is {limit} bytes",
                 error_type="invalid_request_error",
                 code="request_entity_too_large",
                 param=None,

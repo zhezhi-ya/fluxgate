@@ -137,6 +137,50 @@ class Settings(BaseSettings):
         description="请求体大小上限（字节，默认 1 MiB；管理端请求体足够，M2 可按需调大）",
     )
 
+    # 数据面（/v1/*）请求体上限：chat 请求可能携带长上下文，独立于管理端的 max_request_body_bytes
+    max_chat_body_bytes: int = Field(
+        default=8 * 1024 * 1024,
+        ge=1,
+        description="数据面 /v1/* 请求体大小上限（字节，默认 8 MiB，见 DEV_SPEC 6.8）",
+    )
+
+    # 上游出站 HTTP 客户端（M2 数据面，见 DEV_SPEC 6.8）
+    upstream_pool_max_connections: int = Field(
+        default=1000,
+        ge=1,
+        description="上游 httpx 连接池最大连接数（全进程共享）",
+    )
+    upstream_pool_max_keepalive: int = Field(
+        default=200,
+        ge=0,
+        description="上游 httpx 连接池最大保活（空闲）连接数",
+    )
+    upstream_keepalive_expiry_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        description="上游空闲保活连接的过期时间（秒）",
+    )
+    upstream_pool_timeout_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        description="等待上游连接池空闲连接的超时时间（秒），超时返回 503",
+    )
+    upstream_stream_read_timeout_seconds: float = Field(
+        default=120.0,
+        gt=0,
+        description="流式响应中相邻两个 chunk 之间的读超时（秒，首包超时由渠道 timeout_ms 决定）",
+    )
+    upstream_max_sse_line_bytes: int = Field(
+        default=1024 * 1024,
+        ge=1024,
+        description="单条 SSE 行/单个 SSE 事件的字节上限（超限视为上游协议错误并安全结束流）",
+    )
+    upstream_max_response_bytes: int = Field(
+        default=16 * 1024 * 1024,
+        ge=1024,
+        description="非流式上游响应体的字节上限（超限返回 502）",
+    )
+
     # 可观测配置
     log_level: LogLevel = Field(
         default="INFO",
