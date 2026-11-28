@@ -4,6 +4,12 @@
 
     await KeyAuthenticator(session_factory).authenticate(raw_key) -> AuthContext
 
+``KeyAuthenticator`` 是**进程级单例**：由 ``main.lifespan`` 创建并挂在
+``app.state.key_authenticator``，``api/deps.get_auth_context`` 复用它（M3 的 L1 ``TTLCache`` /
+``Singleflight`` / Pub/Sub 失效监听都挂在这个实例上，每请求新建实例会让它们全部失效）。
+``AuthContext`` 含租户并发上限 ``concurrency_limit``，
+与鉴权同一次查询（``api_keys JOIN tenants``）取出。
+
 错误码（OpenAI 兼容错误体，由 ``errors.py`` 统一渲染）：
 
 - 缺失 / 格式错误 / 未知 / 已吊销（``is_active=false``）→ 401 ``invalid_api_key``（消息完全相同，
@@ -45,6 +51,8 @@ class AuthContext:
     api_key_id: int
     rpm_limit: int
     tpm_limit: int
+    # 租户级并发活跃流上限（tenants.concurrency_limit；M3 的 rate_limit.lua 使用）
+    concurrency_limit: int
 
 
 def _invalid_key() -> AuthenticationError:
@@ -91,7 +99,7 @@ class KeyAuthenticator:
             async with self._session_factory() as session:
                 row = (
                     await session.execute(
-                        select(ApiKey, Tenant.status)
+                        select(ApiKey, Tenant.status, Tenant.concurrency_limit)
                         .join(Tenant, Tenant.id == ApiKey.tenant_id, isouter=True)
                         .where(ApiKey.key_hash == key_hash)
                     )
@@ -102,7 +110,7 @@ class KeyAuthenticator:
 
         if row is None:
             raise _invalid_key()
-        api_key, tenant_status = row
+        api_key, tenant_status, concurrency_limit = row
         if not api_key.is_active or tenant_status is None:
             raise _invalid_key()
         expires_at = api_key.expires_at
@@ -120,6 +128,7 @@ class KeyAuthenticator:
             api_key_id=api_key.id,
             rpm_limit=api_key.rpm_limit,
             tpm_limit=api_key.tpm_limit,
+            concurrency_limit=concurrency_limit,
         )
 
 

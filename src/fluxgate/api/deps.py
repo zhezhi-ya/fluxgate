@@ -73,13 +73,30 @@ def get_upstream_client(request: Request) -> httpx.AsyncClient:
     return client
 
 
-async def get_auth_context(
+def get_key_authenticator(
     request: Request,
     session_factory: Annotated[async_sessionmaker[AsyncSession], Depends(get_session_factory)],
+) -> KeyAuthenticator:
+    """返回进程级单例 ``KeyAuthenticator``（``main.lifespan`` 创建并挂在 ``app.state``）。
+
+    未启动 lifespan（部分单测直接用 ASGITransport）时惰性创建一次并缓存到 ``app.state``，
+    仍保持“每个应用实例只有一个”。鉴权用独立短会话（见 ``KeyAuthenticator``）。
+    """
+    state = request.app.state
+    authenticator: object = getattr(state, "key_authenticator", None)
+    if not isinstance(authenticator, KeyAuthenticator):
+        authenticator = KeyAuthenticator(session_factory)
+        state.key_authenticator = authenticator
+    return authenticator
+
+
+async def get_auth_context(
+    request: Request,
+    authenticator: Annotated[KeyAuthenticator, Depends(get_key_authenticator)],
 ) -> AuthContext:
     """数据面 API Key 鉴权依赖（``Authorization: Bearer fg-...``，失败为 OpenAI 兼容 401/403）。"""
     raw_key = parse_bearer_token(request.headers.get("authorization"))
-    return await KeyAuthenticator(session_factory).authenticate(raw_key)
+    return await authenticator.authenticate(raw_key)
 
 
 SessionFactoryDep = Annotated[async_sessionmaker[AsyncSession], Depends(get_session_factory)]
@@ -104,6 +121,7 @@ __all__ = [
     "UpstreamClientDep",
     "get_auth_context",
     "get_db_session",
+    "get_key_authenticator",
     "get_redis",
     "get_session_factory",
     "get_upstream_client",

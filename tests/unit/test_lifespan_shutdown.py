@@ -4,6 +4,7 @@ import pytest
 from fastapi import FastAPI
 
 from fluxgate import main
+from fluxgate.core.auth.key_authenticator import KeyAuthenticator
 
 pytestmark = pytest.mark.unit
 
@@ -35,8 +36,10 @@ async def test_lifespan_drains_background_tasks_before_closing_dependencies(
     monkeypatch.setattr(main, "close_redis", fake_close_redis)
     monkeypatch.setattr(main, "close_mysql", fake_close_mysql)
 
-    async with main.lifespan(FastAPI()):
+    async with main.lifespan(app := FastAPI()):
         order.append("serving")
+        # 进程级单例鉴权器由 lifespan 创建并挂在 app.state
+        assert isinstance(app.state.key_authenticator, KeyAuthenticator)
 
     assert order == [
         "serving",

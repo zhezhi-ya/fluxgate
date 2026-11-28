@@ -10,7 +10,7 @@ import httpx
 import pytest
 from dp_gateway import ADMIN_TOKEN, Gateway, chat_body
 from dp_gateway import gateway as gateway
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from dataplane_support import (
     Behavior,
@@ -203,6 +203,73 @@ async def test_authenticator_contract_returns_context_and_uses_short_session(
         assert cast(Any, engine.pool).checkedout() == 0
     finally:
         await engine.dispose()
+
+
+async def test_auth_context_carries_tenant_concurrency_limit_from_one_query(
+    gateway: Gateway,
+) -> None:
+    tenant = await seed_tenant(gateway.settings, concurrency_limit=3)
+    default_tenant = await seed_tenant(gateway.settings, name="dp-default")
+    key = await seed_api_key(gateway.settings, tenant)
+    default_key = await seed_api_key(gateway.settings, default_tenant)
+    authenticator: KeyAuthenticator = gateway.app.state.key_authenticator
+    engine = gateway.app.state.mysql_engine
+    statements: list[str] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        statements.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", record)
+    try:
+        ctx = await authenticator.authenticate(key.raw)
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", record)
+    assert ctx.concurrency_limit == 3
+    assert len(statements) == 1  # 一次查询（api_keys JOIN tenants）同时取出并发上限
+    assert "tenants" in statements[0] and "concurrency_limit" in statements[0]
+    assert (await authenticator.authenticate(default_key.raw)).concurrency_limit == 10
+
+    changed = await gateway.client.patch(
+        f"/admin/tenants/{tenant}",
+        json={"version": 1, "concurrency_limit": 9},
+        headers=_bearer(ADMIN_TOKEN),
+    )
+    assert changed.status_code == 200, changed.text
+    assert (await authenticator.authenticate(key.raw)).concurrency_limit == 9  # M2 无缓存
+
+
+async def test_key_authenticator_is_a_lifespan_singleton_reused_by_requests(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    singleton = gateway.app.state.key_authenticator
+    assert isinstance(singleton, KeyAuthenticator)
+    tenant = await seed_tenant(gateway.settings)
+    key = await seed_api_key(gateway.settings, tenant)
+
+    constructed = 0
+    original_init = KeyAuthenticator.__init__
+
+    def counting_init(self: KeyAuthenticator, *args: Any, **kwargs: Any) -> None:
+        nonlocal constructed
+        constructed += 1
+        original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(KeyAuthenticator, "__init__", counting_init)
+    authenticated: list[str] = []
+    original_authenticate = singleton.authenticate
+
+    async def spy(raw_key: str) -> Any:
+        authenticated.append(raw_key)
+        return await original_authenticate(raw_key)
+
+    monkeypatch.setattr(singleton, "authenticate", spy)
+    for _ in range(5):
+        resp = await gateway.client.get("/v1/models", headers=_bearer(key.raw))
+        assert resp.status_code == 200
+    assert constructed == 0  # 请求路径上没有再创建任何 KeyAuthenticator
+    assert authenticated == [key.raw] * 5  # 全部经由 lifespan 创建的单例
+    assert gateway.app.state.key_authenticator is singleton
+    assert gateway.app.state.mysql_engine.pool.checkedout() == 0  # 仍是独立短会话
 
 
 async def test_mysql_connections_are_not_held_during_streaming(gateway: Gateway) -> None:

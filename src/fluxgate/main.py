@@ -17,6 +17,7 @@ from fluxgate.api.middlewares.admin_audit import AdminAuditMiddleware
 from fluxgate.api.ops import router as ops_router
 from fluxgate.api.v1 import router as v1_router
 from fluxgate.config import get_settings
+from fluxgate.core.auth.key_authenticator import KeyAuthenticator
 from fluxgate.core.proxy.safe_network import create_upstream_client
 from fluxgate.core.proxy.stream_proxy import DEFAULT_DRAIN_TIMEOUT_S, drain_background_tasks
 from fluxgate.logging import setup_logging
@@ -39,6 +40,8 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     application.state.mysql_sessionmaker = mysql_sessionmaker
     application.state.redis = redis_client
     application.state.upstream_client = upstream_client
+    # 进程级单例：M3 的 L1 缓存/Singleflight/失效监听挂在它上面，不能每请求新建
+    application.state.key_authenticator = KeyAuthenticator(mysql_sessionmaker)
 
     try:
         yield

@@ -418,13 +418,19 @@ def new_fernet_key() -> str:
 
 
 async def seed_tenant(
-    settings: Settings, *, status: str = "active", name: str = "dp-tenant"
+    settings: Settings,
+    *,
+    status: str = "active",
+    name: str = "dp-tenant",
+    concurrency_limit: int | None = None,
 ) -> int:
     engine = create_mysql_engine(settings)
     sessionmaker = create_sessionmaker(engine)
     try:
         async with sessionmaker() as session:
             tenant = Tenant(name=name, status=status)
+            if concurrency_limit is not None:
+                tenant.concurrency_limit = concurrency_limit
             session.add(tenant)
             await session.commit()
             return tenant.id
