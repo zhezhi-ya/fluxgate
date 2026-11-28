@@ -26,8 +26,16 @@ BUSINESS_TABLES: tuple[str, ...] = (
     "tenants",
 )
 
-# 集成测试会写入的 Redis Key 前缀（见 DEV_SPEC 7.2）
-REDIS_TEST_PREFIXES: tuple[str, ...] = ("quota:", "auth:", "channel:", "test:")
+# 集成测试会写入的 Redis Key 前缀（见 DEV_SPEC 6.9 / 7.2）
+REDIS_TEST_PREFIXES: tuple[str, ...] = (
+    "auth:",
+    "rl:",
+    "conc:",
+    "quota:",
+    "stream:",
+    "channel:",
+    "test:",
+)
 
 
 def run_alembic(*args: str) -> subprocess.CompletedProcess[str]:

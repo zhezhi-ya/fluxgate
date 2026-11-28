@@ -5,14 +5,21 @@
 """
 
 import logging
-from functools import cache
-from pathlib import Path
 
 from redis.asyncio import Redis
 
+from fluxgate.storage.redis.lua_registry import get_lua_registry, load_lua_script
+
+__all__ = [
+    "INCRBY_IF_EXISTS_SCRIPT",
+    "incr_balance_if_exists",
+    "load_lua_script",
+    "quota_balance_key",
+    "sync_recharge_to_redis",
+]
+
 logger = logging.getLogger(__name__)
 
-_LUA_DIR = Path(__file__).parent / "lua"
 INCRBY_IF_EXISTS_SCRIPT = "incrby_if_exists.lua"
 
 
@@ -21,16 +28,14 @@ def quota_balance_key(tenant_id: int) -> str:
     return f"quota:balance:{tenant_id}"
 
 
-@cache
-def load_lua_script(name: str) -> str:
-    """读取 ``storage/redis/lua/`` 下的 Lua 脚本源码（带缓存）。"""
-    return (_LUA_DIR / name).read_text(encoding="utf-8")
-
-
 async def incr_balance_if_exists(redis: Redis, tenant_id: int, amount_micros: int) -> int | None:
     """若余额 Key 存在则原子 ``INCRBY`` 并返回新值；Key 不存在返回 ``None``（不创建）。"""
-    script = redis.register_script(load_lua_script(INCRBY_IF_EXISTS_SCRIPT))
-    result = await script(keys=[quota_balance_key(tenant_id)], args=[amount_micros])
+    registry = get_lua_registry(redis)
+    result = await registry.run(
+        INCRBY_IF_EXISTS_SCRIPT,
+        keys=[quota_balance_key(tenant_id)],
+        args=[amount_micros],
+    )
     return None if result is None else int(result)
 
 
