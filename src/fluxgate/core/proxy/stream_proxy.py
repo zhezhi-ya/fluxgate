@@ -37,7 +37,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, MutableMapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -187,6 +187,7 @@ class ProxyLimits:
             pool_timeout_s=settings.upstream_pool_timeout_seconds,
             max_sse_line_bytes=settings.upstream_max_sse_line_bytes,
             max_response_bytes=settings.upstream_max_response_bytes,
+            client_write_timeout_s=settings.upstream_client_write_timeout_seconds,
         )
 
 
@@ -462,6 +463,8 @@ class ProxyResponse(Response):
             await asyncio.gather(work, watcher, return_exceptions=True)
 
     async def _run(self, scope: Scope, receive: Receive, send: Send, state: _RunState) -> None:
+        # 所有向客户端的写（起始/数据/结束/错误响应）都带写超时：慢读/半开死连接不会长期占用上游连接
+        send = _guard_send(send, self._limits.client_write_timeout_s)
         try:
             if self._ctx.stream:
                 await self._run_stream(scope, receive, send, state)
@@ -473,6 +476,13 @@ class ProxyResponse(Response):
                 200 if state.response_started else CLIENT_CLOSED_STATUS,
             )
             raise
+        except _ClientGone:
+            # 写失败/写超时：按断连收尾（已确定的 outcome 不会被覆盖），finally 立即释放上游连接
+            state.client_gone = True
+            state.finish(
+                Outcome.CLIENT_DISCONNECTED,
+                200 if state.response_started else CLIENT_CLOSED_STATUS,
+            )
         except Exception:
             state.finish(Outcome.UPSTREAM_ERROR, 500, "internal_error")
             logger.exception("Unexpected failure while proxying request")
@@ -688,8 +698,7 @@ class ProxyResponse(Response):
     @staticmethod
     async def _start_stream(send: Send, state: _RunState) -> None:
         state.response_started = True
-        await _safe_send(
-            send,
+        await send(
             {
                 "type": "http.response.start",
                 "status": 200,
@@ -698,16 +707,16 @@ class ProxyResponse(Response):
                     (b"cache-control", b"no-cache"),
                     (b"x-accel-buffering", b"no"),
                 ],
-            },
+            }
         )
 
     @staticmethod
     async def _write(send: Send, data: bytes) -> None:
-        await _safe_send(send, {"type": "http.response.body", "body": data, "more_body": True})
+        await send({"type": "http.response.body", "body": data, "more_body": True})
 
     @staticmethod
     async def _end_stream(send: Send) -> None:
-        await _safe_send(send, {"type": "http.response.body", "body": b"", "more_body": False})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
 
     # ------------------------------------------------------------------ 非流式
     async def _run_json(self, scope: Scope, receive: Receive, send: Send, state: _RunState) -> None:
@@ -749,13 +758,24 @@ class ProxyResponse(Response):
         await response(scope, receive, send)
 
 
-async def _safe_send(send: Send, message: dict[str, Any]) -> None:
-    try:
-        await send(message)
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        raise _ClientGone from None
+def _guard_send(send: Send, timeout: float) -> Send:
+    """包装 ASGI ``send``：写失败或超过 ``timeout`` 秒都抛 ``_ClientGone``（视作客户端已断开）。
+
+    uvicorn 的 ``send`` 在套接字写缓冲满时会阻塞在 ``drain``：客户端慢读但不断开（或半开死连接）
+    时可能挂起到 OS 的 TCP keepalive 超时（可达数小时），期间一直占着上游连接。这里的超时
+    取消该次写入，调用方据此按 ``client_disconnected`` 收尾并立即释放上游连接。
+    """
+
+    async def guarded(message: MutableMapping[str, Any]) -> None:
+        try:
+            async with asyncio.timeout(timeout):
+                await send(message)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # 含写超时（TimeoutError）与传输层错误
+            raise _ClientGone from None
+
+    return guarded
 
 
 __all__ = [

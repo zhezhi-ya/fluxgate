@@ -170,6 +170,14 @@ class Settings(BaseSettings):
         gt=0,
         description="流式响应中相邻两个 chunk 之间的读超时（秒，首包超时由渠道 timeout_ms 决定）",
     )
+    upstream_client_write_timeout_seconds: float = Field(
+        default=60.0,
+        gt=0,
+        description=(
+            "向客户端写出流式响应的写超时（秒）；客户端慢读/半开死连接超时后按 "
+            "client_disconnected 收尾并立即释放上游连接"
+        ),
+    )
     upstream_max_sse_line_bytes: int = Field(
         default=1024 * 1024,
         ge=1024,

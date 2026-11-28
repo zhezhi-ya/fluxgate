@@ -9,10 +9,12 @@ import asyncio
 import gc
 import json
 import logging
+import socket
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -109,6 +111,7 @@ def _build_app(env_holder: dict[str, Env]) -> FastAPI:
             pool_timeout_s=5.0,
             max_sse_line_bytes=int(request.headers.get("x-test-max-line", str(1024 * 1024))),
             max_response_bytes=int(request.headers.get("x-test-max-body", str(1024 * 1024))),
+            client_write_timeout_s=float(request.headers.get("x-test-write-timeout", "60")),
         )
 
         async def on_result(result: StreamResult) -> None:
@@ -664,6 +667,122 @@ async def test_endless_noise_before_first_event_is_a_502_within_the_cap(
     assert await env.upstream.wait_disconnect(2.0)  # 超限即关闭上游连接
     (result,) = await env.wait_results(1)
     assert result.outcome is Outcome.UPSTREAM_ERROR and result.status == 502
+
+
+# --------------------------------------------------------------------------- 一般-4：客户端写超时
+
+
+def test_write_timeout_comes_from_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.chdir(tmp_path)  # 不读取仓库根目录的 .env
+    monkeypatch.delenv("UPSTREAM_CLIENT_WRITE_TIMEOUT_SECONDS", raising=False)
+    assert Settings().upstream_client_write_timeout_seconds == 60.0
+    monkeypatch.setenv("UPSTREAM_CLIENT_WRITE_TIMEOUT_SECONDS", "7.5")
+    limits = ProxyLimits.from_settings(Settings(), channel_timeout_ms=1000)
+    assert limits.client_write_timeout_s == 7.5
+    monkeypatch.setenv("UPSTREAM_CLIENT_WRITE_TIMEOUT_SECONDS", "0")
+    with pytest.raises(ValueError):
+        Settings()
+
+
+@pytest.mark.parametrize("hang_at", ["start", "first_body", "later_body"])
+async def test_stalled_client_write_times_out_and_releases_upstream(env: Env, hang_at: str) -> None:
+    """send 永远不返回（慢读/半开连接）：写超时 → client_disconnected → 上游连接立即释放。"""
+    env.upstream.behavior = Behavior(
+        endless_event=b'data: {"choices":[{"delta":{"content":"z"}}]}\n\n'
+    )
+    response = _direct_response(env, client_write_timeout_s=0.3)
+    forever = asyncio.Event()
+    calls = 0
+
+    async def receive() -> dict[str, Any]:
+        await forever.wait()  # 客户端从不发 FIN：watcher 永不唤醒
+        return {}
+
+    async def send(message: dict[str, Any]) -> None:
+        nonlocal calls
+        calls += 1
+        hang_on = {"start": 1, "first_body": 2, "later_body": 5}[hang_at]
+        if calls >= hang_on:
+            await forever.wait()
+
+    started = time.monotonic()
+    await asyncio.wait_for(response({"type": "http", "state": {}}, receive, send), 5.0)  # type: ignore[arg-type]
+    elapsed = time.monotonic() - started
+    assert 0.25 <= elapsed < 2.0  # 约等于写超时，而不是无限期挂起
+    (result,) = await env.wait_results(1)
+    assert result.outcome is Outcome.CLIENT_DISCONNECTED
+    assert result.status == 200
+    assert await env.upstream.wait_disconnect(1.0)  # 上游连接被立即关闭
+    assert await wait_until(lambda: (get_pool_stats(env.upstream_client) or _EMPTY).borrowed == 0)
+
+
+async def test_stalled_end_write_keeps_the_completed_outcome(env: Env) -> None:
+    env.upstream.behavior = Behavior(pieces=[make_sse_stream(["a"])])
+    response = _direct_response(env, client_write_timeout_s=0.3)
+    forever = asyncio.Event()
+
+    async def receive() -> dict[str, Any]:
+        await forever.wait()
+        return {}
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.body" and message.get("more_body") is False:
+            await forever.wait()  # 结束帧写不出去
+
+    await asyncio.wait_for(response({"type": "http", "state": {}}, receive, send), 5.0)  # type: ignore[arg-type]
+    (result,) = await env.wait_results(1)
+    assert result.outcome is Outcome.COMPLETED  # 上游流确已完整结束，不改写成断连
+    assert await wait_until(lambda: (get_pool_stats(env.upstream_client) or _EMPTY).borrowed == 0)
+
+
+async def test_stalled_error_response_write_does_not_hang_the_request(env: Env) -> None:
+    env.upstream.behavior = Behavior(status=500, body=b"{}")
+    response = _direct_response(env, client_write_timeout_s=0.3)
+    forever = asyncio.Event()
+
+    async def receive() -> dict[str, Any]:
+        await forever.wait()
+        return {}
+
+    async def send(message: dict[str, Any]) -> None:
+        await forever.wait()
+
+    await asyncio.wait_for(response({"type": "http", "state": {}}, receive, send), 5.0)  # type: ignore[arg-type]
+    (result,) = await env.wait_results(1)
+    assert result.status == 502 and result.outcome is Outcome.UPSTREAM_ERROR
+
+
+async def test_client_that_never_reads_cannot_pin_the_upstream_connection(env: Env) -> None:
+    """真实 socket：客户端发完请求后既不读取也不断开（小接收缓冲区），网关写超时后释放上游。"""
+    event = b'data: {"choices":[{"delta":{"content":"' + b"x" * 200_000 + b'"}}]}\n\n'
+    env.upstream.behavior = Behavior(endless_event=event, chunk_interval=0.001)
+    host, port = env.url.removeprefix("http://").split(":")
+    body = json.dumps(_payload(stream=True)).encode()
+    request = (
+        f"POST /proxy HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n"
+        f"Content-Length: {len(body)}\r\nx-test-write-timeout: 0.5\r\n"
+        "x-test-chunk-timeout: 30\r\n\r\n"
+    ).encode() + body
+
+    loop = asyncio.get_running_loop()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)  # 小接收窗口：很快就写不动
+    sock.setblocking(False)
+    try:
+        await loop.sock_connect(sock, (host, int(port)))
+        await loop.sock_sendall(sock, request)  # 之后一个字节都不读，也不 close
+        assert await wait_until(lambda: len(env.upstream.requests) == 1, timeout=3.0)
+        started = time.monotonic()
+        (result,) = await env.wait_results(1, timeout=12.0)
+        assert time.monotonic() - started < 10.0
+        assert result.outcome is Outcome.CLIENT_DISCONNECTED and result.status == 200
+        assert await env.upstream.wait_disconnect(2.0)  # 上游连接已释放
+        assert await wait_until(lambda: env.upstream.active_streams == 0, timeout=2.0)
+        assert await wait_until(
+            lambda: (get_pool_stats(env.upstream_client) or _EMPTY).borrowed == 0, timeout=2.0
+        )
+    finally:
+        sock.close()
 
 
 # --------------------------------------------------------------------------- 断连
