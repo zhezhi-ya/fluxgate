@@ -478,6 +478,9 @@ class ProxyResponse(Response):
             return
         if code == 429:
             raise upstream_rate_limited(_safe_retry_after(resp.headers.get("retry-after")))
+        if code in (401, 403, 407):
+            # 上游拒绝的是网关配置的渠道密钥，不是客户端的 Key；透传会误导客户端，统一为 502
+            raise bad_gateway("upstream_auth_rejected")
         if 400 <= code < 500:
             raise upstream_client_error(code)
         raise bad_gateway(f"upstream_status_{code // 100}xx")
