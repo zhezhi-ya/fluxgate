@@ -15,10 +15,12 @@
 from collections.abc import AsyncGenerator
 from typing import Annotated
 
+import httpx
 from fastapi import Depends, Path, Query, Request
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from fluxgate.core.auth.key_authenticator import AuthContext, KeyAuthenticator, parse_bearer_token
 from fluxgate.errors import ServiceUnavailableError
 from fluxgate.storage.mysql.session import get_sessionmaker
 
@@ -52,6 +54,38 @@ def get_redis(request: Request) -> Redis:
 DbSessionDep = Annotated[AsyncSession, Depends(get_db_session)]
 RedisDep = Annotated[Redis, Depends(get_redis)]
 
+
+def get_session_factory(request: Request) -> async_sessionmaker[AsyncSession]:
+    """注入会话工厂（数据面用它开**独立短会话**，避免在流式响应期间占用 MySQL 连接）。"""
+    session_factory: async_sessionmaker[AsyncSession] | None = getattr(
+        request.app.state,
+        "mysql_sessionmaker",
+        None,
+    )
+    return session_factory if session_factory is not None else get_sessionmaker()
+
+
+def get_upstream_client(request: Request) -> httpx.AsyncClient:
+    """注入 lifespan 创建并挂在 ``app.state.upstream_client`` 的全局共享上游 HTTP 客户端。"""
+    client: object = getattr(request.app.state, "upstream_client", None)
+    if not isinstance(client, httpx.AsyncClient):
+        raise ServiceUnavailableError("Upstream client is not initialized on app.state")
+    return client
+
+
+async def get_auth_context(
+    request: Request,
+    session_factory: Annotated[async_sessionmaker[AsyncSession], Depends(get_session_factory)],
+) -> AuthContext:
+    """数据面 API Key 鉴权依赖（``Authorization: Bearer fg-...``，失败为 OpenAI 兼容 401/403）。"""
+    raw_key = parse_bearer_token(request.headers.get("authorization"))
+    return await KeyAuthenticator(session_factory).authenticate(raw_key)
+
+
+SessionFactoryDep = Annotated[async_sessionmaker[AsyncSession], Depends(get_session_factory)]
+UpstreamClientDep = Annotated[httpx.AsyncClient, Depends(get_upstream_client)]
+AuthContextDep = Annotated[AuthContext, Depends(get_auth_context)]
+
 # MySQL BIGINT 有符号上界：超界的路径 ID / cursor 一律 422，不穿透到数据库层
 MAX_BIGINT = 2**63 - 1
 PositiveBigIntPath = Annotated[int, Path(ge=1, le=MAX_BIGINT, description="主键 ID")]
@@ -61,10 +95,16 @@ CursorQuery = Annotated[
 
 __all__ = [
     "MAX_BIGINT",
+    "AuthContextDep",
     "CursorQuery",
     "DbSessionDep",
     "PositiveBigIntPath",
     "RedisDep",
+    "SessionFactoryDep",
+    "UpstreamClientDep",
+    "get_auth_context",
     "get_db_session",
     "get_redis",
+    "get_session_factory",
+    "get_upstream_client",
 ]
