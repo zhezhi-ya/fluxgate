@@ -39,9 +39,14 @@ def _request_id(request: Request) -> str:
     return request_id_ctx_var.get() or ""
 
 
+async def _read_body(request: Request) -> bytes:
+    """分块读取请求体而不写入 ``request._body`` 缓存（缓存会让原始字节活到整个 SSE 流结束）。"""
+    return b"".join([chunk async for chunk in request.stream()])
+
+
 async def _parse_body(request: Request) -> ChatCompletionRequest:
     """鉴权之后解析并校验请求体；失败渲染为 OpenAI 兼容 422（不回显请求内容）。"""
-    raw = await request.body()
+    raw = await _read_body(request)
     try:
         return ChatCompletionRequest.model_validate_json(raw)
     except ValidationError as exc:

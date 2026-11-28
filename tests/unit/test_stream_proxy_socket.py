@@ -10,6 +10,7 @@ import gc
 import json
 import logging
 import socket
+import sys
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -39,6 +40,7 @@ from fluxgate.api.middlewares import (
 )
 from fluxgate.config import Settings
 from fluxgate.core.proxy.adapters import OpenAICompatAdapter
+from fluxgate.core.proxy.adapters.base import UpstreamRequest
 from fluxgate.core.proxy.safe_network import PoolStats, create_upstream_client, get_pool_stats
 from fluxgate.core.proxy.stream_proxy import (
     _BACKGROUND_TASKS,
@@ -214,6 +216,7 @@ async def test_non_stream_json_is_passed_through_verbatim(env: Env) -> None:
     assert resp.content == body  # 字节级一致，model 不被改写
     assert resp.headers["content-type"].startswith("application/json")
     assert resp.headers["x-request-id"]
+    assert resp.headers["cache-control"] == "no-cache"  # 6.8：非流式同样带 no-cache
     sent = env.upstream.requests[0].json()
     assert sent["model"] == "up-model" and sent["stream"] is False
     assert "stream_options" not in sent
@@ -667,6 +670,69 @@ async def test_endless_noise_before_first_event_is_a_502_within_the_cap(
     assert await env.upstream.wait_disconnect(2.0)  # 超限即关闭上游连接
     (result,) = await env.wait_results(1)
     assert result.outcome is Outcome.UPSTREAM_ERROR and result.status == 502
+
+
+async def test_request_body_is_released_once_it_has_been_sent(env: Env) -> None:
+    """建议-1：流式响应进行期间，网关不再驻留已发送完毕的上游请求体（最高 8 MiB）。
+
+    bytes 对象不能被弱引用，这里用引用计数证明：除测试自己的局部变量外，没有任何对象持有它。
+    """
+    env.upstream.behavior = Behavior(endless_event=b'data: {"choices":[]}\n\n')
+    payload_bytes = json.dumps({**_payload(stream=True), "pad": "x" * 4096}).encode()
+    body = bytes(bytearray(payload_bytes))  # 全新的 bytes 对象（不与任何常量共享）
+    upstream = UpstreamRequest(
+        url=env.upstream.base_url + "/v1/chat/completions",
+        headers={"Content-Type": "application/json", "Authorization": "Bearer sk-x"},
+        body=body,
+        stream=True,
+    )
+    response = ProxyResponse(
+        client=env.upstream_client,
+        upstream=upstream,
+        ctx=ProxyContext("rid", str(uuid.uuid4()), 1, 2, 3, "gpt-x", True),
+        limits=ProxyLimits(3.0, 5.0, 5.0, 1 << 20, 1 << 20),
+        on_result=lambda r: _append(env.results, r),
+    )
+    del upstream
+    held_before_send = sys.getrefcount(body)
+    assert held_before_send > 2  # 发送前：ProxyResponse 持有请求体
+    sent: list[dict[str, Any]] = []
+    never = asyncio.Event()
+
+    async def receive() -> dict[str, Any]:
+        await never.wait()
+        return {}
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    task = asyncio.ensure_future(response({"type": "http", "state": {}}, receive, send))  # type: ignore[arg-type]
+    try:
+        assert await wait_until(lambda: len(sent) >= 2, timeout=3.0)  # 上游已在流式返回
+        for _ in range(3):
+            gc.collect()
+            await asyncio.sleep(0)
+        # 流仍在进行，但请求体已无其他引用：只剩局部变量 body 与 getrefcount 的实参
+        assert sys.getrefcount(body) == 2
+        received = env.upstream.requests[0]
+        assert received.body == payload_bytes  # 上游收到的内容完全一致
+        assert received.headers["content-length"] == str(len(payload_bytes))
+        assert "transfer-encoding" not in received.headers
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    await env.wait_results(1)
+
+
+async def test_released_request_body_cannot_be_sent_twice(env: Env) -> None:
+    response = _direct_response(env, stream=False)
+    env.upstream.behavior = Behavior(body=b'{"choices":[]}')
+    state = _RunState(t0=time.monotonic())
+    first = await response._send_upstream(state)  # noqa: SLF001
+    await first.aclose()
+    with pytest.raises(RuntimeError, match="already been released"):
+        await response._send_upstream(state)  # noqa: SLF001
 
 
 # --------------------------------------------------------------------------- 一般-4：客户端写超时

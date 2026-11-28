@@ -303,6 +303,18 @@ class _ClientGone(Exception):
     """向客户端写出失败（连接已断开）。"""
 
 
+class _ReleasingBody(httpx.AsyncByteStream):
+    """一次性请求体：被读取发送后立即丢弃自身对字节的引用（配合显式 ``Content-Length``）。"""
+
+    def __init__(self, body: bytes) -> None:
+        self._body: bytes | None = body
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        body, self._body = self._body, None
+        if body is not None:
+            yield body
+
+
 @dataclass(slots=True)
 class _RunState:
     t0: float
@@ -435,7 +447,11 @@ class ProxyResponse(Response):
     ) -> None:
         super().__init__(status_code=200)
         self._client = client
-        self._upstream = upstream
+        # 不保留 UpstreamRequest 本身：请求体（最高 8 MiB）在 _send_upstream 发送完成后即释放，
+        # 避免长上下文流式请求在整个 SSE 期间驻留一份已无用的请求体副本
+        self._upstream_url = upstream.url
+        self._upstream_headers = dict(upstream.headers)
+        self._upstream_body: bytes | None = upstream.body
         self._ctx = ctx
         self._limits = limits
         self._on_result = on_result
@@ -537,14 +553,21 @@ class ProxyResponse(Response):
             write=limits.first_byte_timeout_s,
             pool=limits.pool_timeout_s,
         )
+        body, self._upstream_body = self._upstream_body, None  # ProxyResponse 不再持有请求体
+        if body is None:
+            raise RuntimeError("the upstream request body has already been released")
+        headers = {**self._upstream_headers, "Content-Length": str(len(body))}
         request = self._client.build_request(
             "POST",
-            self._upstream.url,
-            headers=dict(self._upstream.headers),
-            content=self._upstream.body,
+            self._upstream_url,
+            headers=headers,
+            content=_ReleasingBody(body),
             timeout=timeout,
         )
+        del body
         resp = await self._client.send(request, stream=True)
+        # 请求已发送完毕：httpx/httpcore 会把 request 钉在响应上直到连接关闭，换成无请求体的占位对象
+        resp.request = httpx.Request("POST", self._upstream_url)
         state.resp = resp
         return resp
 
@@ -754,7 +777,12 @@ class ProxyResponse(Response):
         record_non_stream_output(state.meter, parsed)
         state.finish(Outcome.COMPLETED, 200)
         state.response_started = True
-        response = Response(content=bytes(body), status_code=200, media_type="application/json")
+        response = Response(
+            content=bytes(body),
+            status_code=200,
+            media_type="application/json",
+            headers={"Cache-Control": "no-cache"},
+        )
         await response(scope, receive, send)
 
 
