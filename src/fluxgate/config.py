@@ -15,6 +15,13 @@ LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 # .env.example / 文档中的公开示例占位值前缀；prod 一律拒绝（防止“复制 .env 只改 APP_ENV”上线）
 _PLACEHOLDER_PREFIX = "change-me"
 
+# M3 缓存、租约、限流与分词参数合理上界（防止 PEXPIRE 毫秒转换溢出及异常超大预估冻结）
+MAX_TTL_SECONDS = 86_400 * 365  # 1 年（31,536,000 秒）
+MAX_AUTH_L1_ENTRIES = 10_000_000
+# 与数据面 MAX_TOKENS_LIMIT 及定价 MAX_DEFAULT_MAX_TOKENS 对齐
+MAX_RATE_LIMIT_DEFAULT_TOKENS = 1_000_000
+MAX_TOKENIZER_OFFLOAD_CHARS = 100_000_000
+
 
 def _is_placeholder_secret(value: str) -> bool:
     return value.strip().lower().startswith(_PLACEHOLDER_PREFIX)
@@ -195,30 +202,83 @@ class Settings(BaseSettings):
         description="全局日志级别",
     )
 
-    # 缓存与租约 TTL 默认值（秒，对应 DEV_SPEC 第 6、7 章）
+    # 缓存、限流与租约配置（对应 DEV_SPEC 第 6.9.1、6.9.2、7.2 章）
     auth_l1_ttl_seconds: int = Field(
         default=5,
         ge=1,
-        description="鉴权 L1 本地缓存 TTL（秒）",
+        le=MAX_TTL_SECONDS,
+        description="鉴权 L1 本地缓存 TTL（秒，一致性兜底上界）",
+    )
+    auth_l1_max_entries: int = Field(
+        default=10000,
+        ge=1,
+        le=MAX_AUTH_L1_ENTRIES,
+        description="鉴权 L1 本地缓存最大条目数（Key 事实与租户事实缓存各自容量上限）",
     )
     auth_l2_ttl_seconds: int = Field(
         default=1800,
         ge=1,
+        le=MAX_TTL_SECONDS,
         description="鉴权 L2 Redis 缓存基础 TTL（秒）",
+    )
+    auth_l2_jitter_seconds: int = Field(
+        default=300,
+        ge=0,
+        le=MAX_TTL_SECONDS,
+        description="鉴权 L2 Redis 缓存随机正抖动上限（秒，0 表示不加抖动，防缓存雪崩）",
     )
     auth_null_ttl_seconds: int = Field(
         default=60,
         ge=1,
-        description="鉴权防穿透空值哨兵 TTL（秒）",
+        le=MAX_TTL_SECONDS,
+        description="鉴权防穿透空值哨兵 __NULL__ 的 TTL（秒）",
+    )
+    auth_fill_lock_ttl_seconds: int = Field(
+        default=5,
+        ge=1,
+        le=MAX_TTL_SECONDS,
+        description="鉴权回源防击穿 Redis 短租约互斥锁 TTL（秒）",
+    )
+    auth_tombstone_ttl_seconds: int = Field(
+        default=60,
+        ge=1,
+        le=MAX_TTL_SECONDS,
+        description="鉴权失效防旧值回填墓碑 Key 的 TTL（秒）",
     )
     concurrency_lease_ttl_seconds: int = Field(
         default=120,
         ge=1,
-        description="租户并发活跃流租约过期时间（秒）",
+        le=MAX_TTL_SECONDS,
+        description="租户并发活跃流租约过期时间（秒，进程强杀后自愈上界）",
+    )
+    concurrency_lease_renew_interval_seconds: int = Field(
+        default=30,
+        ge=1,
+        le=MAX_TTL_SECONDS,
+        description=(
+            "流式期间并发租约续租间隔（秒，必须严格小于 concurrency_lease_ttl_seconds 的一半）"
+        ),
+    )
+    rate_limit_default_max_tokens: int = Field(
+        default=1024,
+        ge=1,
+        le=MAX_RATE_LIMIT_DEFAULT_TOKENS,
+        description="请求未显式指定 max_tokens 时用于限流 Token 预估的默认最大输出 Token 数",
+    )
+    rate_limit_fail_open: bool = Field(
+        default=True,
+        description="限流 Redis 后端不可用时的降级策略（True 放行并限频告警，False 返回 503）",
+    )
+    tokenizer_offload_threshold_chars: int = Field(
+        default=20000,
+        ge=1,
+        le=MAX_TOKENIZER_OFFLOAD_CHARS,
+        description="输入字符数超过该阈值时将分词估算卸载至线程池执行，避免阻塞事件循环",
     )
     quota_reservation_ttl_seconds: int = Field(
         default=600,
         ge=1,
+        le=MAX_TTL_SECONDS,
         description="额度预冻结凭证 TTL（秒）",
     )
 
@@ -244,6 +304,36 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return value.strip().upper()
         return value
+
+    @field_validator(
+        "auth_l1_ttl_seconds",
+        "auth_l1_max_entries",
+        "auth_l2_ttl_seconds",
+        "auth_l2_jitter_seconds",
+        "auth_null_ttl_seconds",
+        "auth_fill_lock_ttl_seconds",
+        "auth_tombstone_ttl_seconds",
+        "concurrency_lease_ttl_seconds",
+        "concurrency_lease_renew_interval_seconds",
+        "rate_limit_default_max_tokens",
+        "tokenizer_offload_threshold_chars",
+        "quota_reservation_ttl_seconds",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_for_int_fields(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("Input should be a valid integer, not a boolean")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_concurrency_lease_settings(self) -> Self:
+        if self.concurrency_lease_renew_interval_seconds * 2 >= self.concurrency_lease_ttl_seconds:
+            raise ValueError(
+                "CONCURRENCY_LEASE_RENEW_INTERVAL_SECONDS must be strictly less than "
+                "half of CONCURRENCY_LEASE_TTL_SECONDS"
+            )
+        return self
 
     @model_validator(mode="after")
     def _validate_prod_security_settings(self) -> Self:

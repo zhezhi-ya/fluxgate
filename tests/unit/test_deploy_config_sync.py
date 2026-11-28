@@ -17,7 +17,38 @@ DATA_PLANE_FIELDS = sorted(
     for name in Settings.model_fields
     if name.startswith("upstream_") or name in {"max_request_body_bytes", "max_chat_body_bytes"}
 )
+M3_GOVERNANCE_FIELDS = sorted(
+    name
+    for name in Settings.model_fields
+    if name.startswith(("auth_", "concurrency_lease_", "rate_limit_", "tokenizer_"))
+)
+EXPECTED_M3_FIELDS = {
+    "auth_l1_ttl_seconds",
+    "auth_l1_max_entries",
+    "auth_l2_ttl_seconds",
+    "auth_l2_jitter_seconds",
+    "auth_null_ttl_seconds",
+    "auth_fill_lock_ttl_seconds",
+    "auth_tombstone_ttl_seconds",
+    "concurrency_lease_ttl_seconds",
+    "concurrency_lease_renew_interval_seconds",
+    "rate_limit_default_max_tokens",
+    "rate_limit_fail_open",
+    "tokenizer_offload_threshold_chars",
+}
 COMPOSE_DEFAULT = re.compile(r"^\$\{(?P<name>[A-Z0-9_]+):-(?P<default>[^}]*)\}$")
+
+
+def _assert_raw_matches_default(raw_value: str, default: object) -> None:
+    if isinstance(default, bool):
+        normalized = raw_value.strip().lower()
+        assert normalized in {"true", "false"}, f"Expected boolean literal, got {raw_value!r}"
+        assert (normalized == "true") is default
+    elif isinstance(default, int):
+        assert int(raw_value) == default
+    else:
+        assert isinstance(default, float)
+        assert float(raw_value) == default
 
 
 def _env_example() -> dict[str, str]:
@@ -66,5 +97,33 @@ def test_compose_gateway_passes_every_data_plane_setting_with_the_code_default(
 
 @pytest.mark.parametrize("field", DATA_PLANE_FIELDS)
 def test_readme_documents_every_data_plane_setting(field: str) -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert f"`{field.upper()}`" in readme
+
+
+def test_m3_governance_field_list_matches_spec_6_9_2() -> None:
+    assert set(M3_GOVERNANCE_FIELDS) == EXPECTED_M3_FIELDS
+
+
+@pytest.mark.parametrize("field", M3_GOVERNANCE_FIELDS)
+def test_env_example_has_every_m3_setting_with_the_code_default(field: str) -> None:
+    env_name = field.upper()
+    values = _env_example()
+    assert env_name in values, f"{env_name} missing from .env.example"
+    _assert_raw_matches_default(values[env_name], Settings.model_fields[field].default)
+
+
+@pytest.mark.parametrize("field", M3_GOVERNANCE_FIELDS)
+def test_compose_gateway_passes_every_m3_setting_with_the_code_default(field: str) -> None:
+    env_name = field.upper()
+    environment = _gateway_environment()
+    assert env_name in environment, f"{env_name} missing from docker-compose gateway.environment"
+    match = COMPOSE_DEFAULT.match(str(environment[env_name]))
+    assert match is not None and match["name"] == env_name
+    _assert_raw_matches_default(match["default"], Settings.model_fields[field].default)
+
+
+@pytest.mark.parametrize("field", M3_GOVERNANCE_FIELDS)
+def test_readme_documents_every_m3_setting(field: str) -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert f"`{field.upper()}`" in readme

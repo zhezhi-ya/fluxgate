@@ -221,6 +221,23 @@ data: {"error":{"message":"The upstream stream was interrupted.","type":"upstrea
 | `UPSTREAM_MAX_SSE_LINE_BYTES` | `1048576` | 单条 SSE 行/事件上限；首个数据事件之前的缓冲上限为其 2 倍 |
 | `UPSTREAM_MAX_RESPONSE_BYTES` | `16777216` | 非流式上游响应体上限 |
 
+#### 鉴权缓存、多维限流与分词配置（M3）
+
+| 环境变量 | 默认 | 说明 |
+| :--- | :--- | :--- |
+| `AUTH_L1_TTL_SECONDS` | `5` | 鉴权 L1 进程内缓存 TTL（秒，吊销/停用全实例生效的一致性兜底上界） |
+| `AUTH_L1_MAX_ENTRIES` | `10000` | 鉴权 L1 进程内缓存最大条目数 |
+| `AUTH_L2_TTL_SECONDS` | `1800` | 鉴权 L2 Redis 缓存基础 TTL（秒） |
+| `AUTH_L2_JITTER_SECONDS` | `300` | 鉴权 L2 缓存随机正抖动上限（秒，`>=0`，防缓存雪崩） |
+| `AUTH_NULL_TTL_SECONDS` | `60` | 不存在的 API Key 防穿透空值哨兵 `__NULL__` 的 TTL（秒） |
+| `AUTH_FILL_LOCK_TTL_SECONDS` | `5` | 鉴权回源防击穿 Redis 短租约互斥锁 TTL（秒） |
+| `AUTH_TOMBSTONE_TTL_SECONDS` | `60` | 鉴权失效防旧值回填墓碑 Key 的 TTL（秒） |
+| `CONCURRENCY_LEASE_TTL_SECONDS` | `120` | 租户并发活跃流租约过期时间（秒，进程被强杀后的自愈上界） |
+| `CONCURRENCY_LEASE_RENEW_INTERVAL_SECONDS` | `30` | 流式期间并发租约续租间隔（秒，必须严格小于 `CONCURRENCY_LEASE_TTL_SECONDS / 2`） |
+| `RATE_LIMIT_DEFAULT_MAX_TOKENS` | `1024` | 请求未显式传 `max_tokens` 时用于限流预估的默认最大输出 Token 数（上限 `1000000`） |
+| `RATE_LIMIT_FAIL_OPEN` | `true` | 限流 Redis 后端不可用时的策略（`true` 放行并限频告警，`false` 返回 `503`） |
+| `TOKENIZER_OFFLOAD_THRESHOLD_CHARS` | `20000` | 输入字符数超过该阈值时将分词估算放入线程池，避免阻塞事件循环 |
+
 以上变量均已写入 `.env.example` 与 `docker-compose.yml` 的 `gateway` 环境（有测试保证三处同步）。
 
 ---
@@ -244,7 +261,7 @@ pytest -m "not integration and not e2e"
 pytest -m "integration or e2e"
 ```
 
-> **集成测试约定**：会话开始时自动 `alembic upgrade head`，用例间只按表 `DELETE` 业务数据、只清理测试使用的 Redis Key 前缀（`quota:`/`auth:`/`channel:`/`test:`，不执行 `flushdb`），**不会**在结束时 `downgrade base`——跑完后本地库仍在 head 可直接启动网关；仅 `test_storage_and_migrations.py` 的迁移专项测试会回退/重建，并在结束后恢复到 head。连接串取自 `MYSQL_DSN` / `REDIS_URL`（CI 的 `integration` 作业使用 `services` 启动的 `mysql:8.0` 与 `redis:7`）。
+> **集成测试约定**：会话开始时自动 `alembic upgrade head`，用例间只按表 `DELETE` 业务数据、只清理测试使用的 Redis Key 前缀（`auth:`/`rl:`/`conc:`/`quota:`/`stream:`/`channel:`/`test:`，不执行 `flushdb`），**不会**在结束时 `downgrade base`——跑完后本地库仍在 head 可直接启动网关；仅 `test_storage_and_migrations.py` 的迁移专项测试会回退/重建，并在结束后恢复到 head。连接串取自 `MYSQL_DSN` / `REDIS_URL`（CI 的 `integration` 作业使用 `services` 启动的 `mysql:8.0` 与 `redis:7`）。
 
 ---
 
