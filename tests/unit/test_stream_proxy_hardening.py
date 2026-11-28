@@ -6,11 +6,17 @@ import httpx
 import pytest
 
 from fluxgate.core.proxy.adapters.base import UpstreamRequest
-from fluxgate.core.proxy.sse import SSEParser, SSEProtocolError, StreamMeter
+from fluxgate.core.proxy.sse import (
+    OUTPUT_TEXT_RETAIN_LIMIT,
+    SSEParser,
+    SSEProtocolError,
+    StreamMeter,
+)
 from fluxgate.core.proxy.stream_proxy import (
     ProxyContext,
     ProxyLimits,
     ProxyResponse,
+    record_non_stream_output,
 )
 
 pytestmark = pytest.mark.unit
@@ -62,3 +68,37 @@ async def test_legit_first_event_after_comments_within_cap_is_still_accepted() -
         stream(), SSEParser(2048), StreamMeter()
     )
     assert first.endswith(b'"a"}}]}\n\n')
+
+
+# --------------------------------------------------------------------------- 严重-3：文本记录与截断
+
+
+def test_meter_add_text_counts_everything_but_retains_a_bounded_prefix() -> None:
+    meter = StreamMeter()
+    meter.add_text("")
+    chunk = "x" * (OUTPUT_TEXT_RETAIN_LIMIT // 2 + 1)
+    for _ in range(4):
+        meter.add_text(chunk)
+    assert meter.output_text_len == 4 * len(chunk)  # 计数不受截断影响
+    assert OUTPUT_TEXT_RETAIN_LIMIT <= len(meter.output_text) <= 2 * len(chunk)
+    assert len(meter.output_text) < meter.output_text_len
+
+
+def test_non_stream_output_recorder_reuses_the_meter_logic() -> None:
+    meter = StreamMeter()
+    record_non_stream_output(
+        meter,
+        {
+            "choices": [
+                {"message": {"content": "ab"}},
+                {"message": {"content": None}},
+                {"message": "bogus"},
+                "bogus",
+                {"message": {"content": "c"}},
+            ]
+        },
+    )
+    assert (meter.output_text, meter.output_text_len) == ("abc", 3)
+    record_non_stream_output(meter, {"choices": "bogus"})
+    record_non_stream_output(meter, [])
+    assert meter.output_text == "abc"

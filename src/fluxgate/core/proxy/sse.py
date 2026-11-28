@@ -139,6 +139,18 @@ class StreamMeter:
     def output_text(self) -> str:
         return "".join(self._text_parts)
 
+    def add_text(self, content: str) -> None:
+        """记录一段输出文本：计数始终累加；保留的文本受 ``OUTPUT_TEXT_RETAIN_LIMIT`` 截断。
+
+        流式（delta.content）与非流式（message.content）共用，保证 M4 的 tiktoken 兜底口径一致。
+        """
+        if not content:
+            return
+        self.output_text_len += len(content)
+        if self._retained < OUTPUT_TEXT_RETAIN_LIMIT:
+            self._text_parts.append(content)
+            self._retained += len(content)
+
     def on_event(self, event: SSEEvent) -> None:
         self.data_events += 1
         data = event.data.strip()
@@ -165,10 +177,7 @@ class StreamMeter:
             delta = choice.get("delta")
             content = delta.get("content") if isinstance(delta, dict) else None
             if isinstance(content, str) and content:
-                self.output_text_len += len(content)
-                if self._retained < OUTPUT_TEXT_RETAIN_LIMIT:
-                    self._text_parts.append(content)
-                    self._retained += len(content)
+                self.add_text(content)
 
 
 __all__ = [

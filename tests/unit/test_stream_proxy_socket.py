@@ -185,6 +185,29 @@ async def test_non_stream_json_is_passed_through_verbatim(env: Env) -> None:
     assert result.usage is not None and result.usage.prompt_tokens == 5
     assert result.usage.completion_tokens == 2
     assert result.output_text_len == 5 and result.ttft_ms is None
+    assert result.output_text == "hello"  # 严重-3：非流式也要保留输出文本供 M4 兜底估算
+
+
+async def test_non_stream_without_usage_still_records_output_text(env: Env) -> None:
+    """上游省略 usage 时 usage 为 None，但 output_text 必须完整，M4 才能 tiktoken 兜底。"""
+    body = json.dumps(
+        {
+            "id": "chatcmpl-2",
+            "object": "chat.completion",
+            "choices": [
+                {"index": 0, "message": {"role": "assistant", "content": "hello "}},
+                {"index": 1, "message": {"role": "assistant", "content": "你好"}},
+                {"index": 2, "message": {"role": "assistant", "content": None}},
+            ],
+        }
+    ).encode()
+    env.upstream.behavior = Behavior(body=body)
+    resp = await env.client.post("/proxy", json=_payload(stream=False))
+    assert resp.status_code == 200 and resp.content == body
+    (result,) = await env.wait_results(1)
+    assert result.usage is None and result.usage_source.value == "none"
+    assert result.output_text == "hello 你好"
+    assert result.output_text_len == len("hello 你好")
 
 
 async def test_non_stream_invalid_json_from_upstream_is_502(env: Env) -> None:

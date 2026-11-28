@@ -347,17 +347,18 @@ async def _wait_for_disconnect(receive: Receive) -> None:
             return
 
 
-def _non_stream_output_len(obj: object) -> int:
-    total = 0
-    if isinstance(obj, dict):
-        choices = obj.get("choices")
-        if isinstance(choices, list):
-            for choice in choices:
-                message = choice.get("message") if isinstance(choice, dict) else None
-                content = message.get("content") if isinstance(message, dict) else None
-                if isinstance(content, str):
-                    total += len(content)
-    return total
+def record_non_stream_output(meter: StreamMeter, obj: object) -> None:
+    """把非流式响应里各 choice 的 ``message.content`` 记入 ``meter``（复用其截断逻辑）。"""
+    if not isinstance(obj, dict):
+        return
+    choices = obj.get("choices")
+    if not isinstance(choices, list):
+        return
+    for choice in choices:
+        message = choice.get("message") if isinstance(choice, dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, str):
+            meter.add_text(content)
 
 
 class ProxyResponse(Response):
@@ -659,7 +660,7 @@ class ProxyResponse(Response):
         await self._close_upstream(state)  # 已读完，归还连接后再写客户端
         usage = extract_usage(parsed)
         state.meter.usage = usage
-        state.meter.output_text_len = _non_stream_output_len(parsed)
+        record_non_stream_output(state.meter, parsed)
         state.finish(Outcome.COMPLETED, 200)
         state.response_started = True
         response = Response(content=bytes(body), status_code=200, media_type="application/json")
@@ -686,4 +687,5 @@ __all__ = [
     "StreamResult",
     "classify_exception",
     "log_proxy_result",
+    "record_non_stream_output",
 ]
