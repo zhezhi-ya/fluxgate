@@ -322,6 +322,31 @@ fluxgate/                              # 工作区根目录 (H:\Project\后端)
 
 可配置：首字延迟分布、吐字速率、固定/随机输出长度、按概率注入 `429/500/超时/中途断流`、返回/不返回 `usage`。它既是压测沙箱，也是故障转移、熔断、断连结算等 e2e 测试的确定性依赖。
 
+#### 6.7.1 Mock 上游接口契约（v1.4 新增，M2 并行开发的唯一依据）
+
+- **协议**：`POST /v1/chat/completions` 完全兼容 OpenAI。`stream=true` 返回 SSE（每个事件 `data: {json}\n\n`，结尾 `data: [DONE]\n\n`），chunk 的 `object="chat.completion.chunk"`、`id="chatcmpl-mock-<n>"`、`model` 回显请求的 model；首块 `delta={"role":"assistant","content":""}`，随后每个 token 一块 `delta.content`，末块 `finish_reason="stop"`（若被 `max_tokens` 截断则为 `"length"`）；当请求带 `stream_options.include_usage=true`（且配置 `include_usage=true`）时，在 `[DONE]` 前追加一块 `choices=[]` 且带 `usage` 的 chunk。非流式返回 `chat.completion` JSON（`include_usage=false` 时省略 `usage`）。
+- **用量可复算**：`prompt_tokens` = Σ(每条 message 的 content 按空白分词数 + 3)；`completion_tokens` = 实际发出的 token 数（含被中途中止的情形下，usage 不发）。便于 M4 精确断言。
+- **运行期配置**：`GET /mock/config`、`PUT /mock/config`（整体覆盖，JSON）。字段与默认：`first_token_delay_ms=50`、`first_token_jitter_ms=0`、`tokens_per_second=200`（0 表示不限速）、`output_tokens=20`（请求带 `max_tokens` 时取较小者）、`output_text=null`（缺省生成 `tok0 tok1 …`）、`include_usage=true`、`faults={rate_limit_prob,server_error_prob,timeout_prob,midstream_abort_prob 均默认 0；abort_after_tokens=5；timeout_hold_ms=60000}`、`seed=null`。环境变量 `MOCK_*` 提供启动默认值。**单请求覆盖**：请求头 `X-Mock-Config`（同结构 JSON，优先级最高；仅 mock 自身测试使用，网关**不得**透传该头）。
+- **故障注入**：`429` 带 `Retry-After: 1` 与 OpenAI 错误体；`500` 带错误体；`timeout`（接受连接后不响应，直到客户端断开或 `timeout_hold_ms`）；`midstream_abort`（发完 `abort_after_tokens` 个 token 后不发 `[DONE]` 直接断开 TCP 连接）。概率判定在 `seed` 给定时必须可复现。
+- **观测**：`GET /mock/stats` → `{requests_total, active_streams, streams_completed, streams_closed_by_client, faults_injected:{rate_limit,server_error,timeout,midstream_abort}, last_request:{headers(键小写，authorization 仅保留末 4 位), body}}`；`POST /mock/reset` 清零。**客户端断开必须在 ≤1s 内被检测**（`active_streams` 回落、`streams_closed_by_client` 增加）。另有 `GET /healthz`。Mock 不校验 `Authorization`，只记录。
+- **运行**：`python -m mock_upstream`（uvicorn，端口取 `MOCK_PORT`，默认 8001）；`docker-compose.yml` 的 `app` profile 中的 `mock_upstream` 服务须真正可启动。
+
+### 6.8 M2 数据面契约（v1.4 新增）
+
+**范围**：`POST /v1/chat/completions`（同步 + SSE 流式透传）、`GET /v1/models`；**不含**限流、计费、缓存、熔断重试（分别属 M3/M4/M5）。
+
+- **鉴权（M2 最小实现，M3 在其上加缓存）**：`Authorization: Bearer fg-...`；`core/auth/key_authenticator.py` 提供 `authenticate(raw_key) -> AuthContext(tenant_id, api_key_id, rpm_limit, tpm_limit)`，M2 仅**直查 MySQL**（`sha256` → `uk_key_hash`，常量时间比较不适用于库查询，无需额外处理）；`is_active=false`、已过期、租户 `status!=active` 一律拒绝（401/403，OpenAI 错误体，`code` 分别为 `invalid_api_key` / `api_key_expired` / `tenant_suspended`）。缺失/格式错误同为 401，不泄露 Key 是否存在。接口签名保持稳定，M3 只替换内部实现。
+- **渠道选择（M2 最小实现，M5 替换为完整路由）**：`core/router/` 提供 `select_channel(session, logical_model) -> ChannelSelection(channel, upstream_model)`：取 `is_enabled` 且存在 `(channel_id, logical_model)` 映射的渠道；**`priority` 数值越小优先级越高**，取最小 priority 组，组内按 `weight` 加权随机；无可用渠道 → 404 `model_not_found`。
+- **上游请求构造**：只透传白名单字段（`model`→替换为 `upstream_model`、`messages`、`stream`、`stream_options`、`max_tokens`、`temperature`、`top_p`、`stop`、`n`、`presence_penalty`、`frequency_penalty`、`user`、`seed`、`tools`、`tool_choice`、`response_format`）；`stream=true` 时强制 `stream_options.include_usage=true`；**客户端的 `Authorization`、`Host`、`X-Mock-*` 及其他头一律不透传**，上游鉴权头由网关用解密后的渠道密钥重新构造；渠道密钥解密失败/主密钥缺失 → 503（不泄密）。
+- **首包前不回头（为 M5 故障转移铺路）**：流式请求**必须先与上游建立连接并读到第一个 SSE chunk，之后才向客户端返回 200 与响应头**。首包前的失败映射：上游 429 → 429（透传 `Retry-After`，错误体改写为 `upstream_rate_limited`）、上游其他 4xx → 同状态码且错误体清洗、上游 5xx/连接失败/协议错误 → 502 `upstream_error`、首包超时（`channel.timeout_ms`）→ 504 `upstream_timeout`。**错误体永不包含上游原文中的密钥或内部地址**。首包后的上游中途断流：向客户端安全结束流（不挂起，不再重试），记录 `status=upstream_aborted`。
+- **透传保真**：SSE 事件按上游原样（逐 chunk 转发，不重新序列化 JSON），仅解析副本以抽取 `usage` 与累计输出文本；非流式直接返回上游 JSON（`model` 字段保持上游返回，**不改写**）。响应头含 `X-Request-ID`、`Cache-Control: no-cache`、`X-Accel-Buffering: no`。
+- **断连语义**：客户端断开 → 生成器被取消 → **上游连接必须被关闭**（Mock 的 `streams_closed_by_client` 在 ≤1s 内增加）；收尾逻辑（记录结果）用 `asyncio.shield` 保护，不得因二次取消而丢失；为 M4 预留 `StreamResult(usage, usage_source, output_text_len, ttft_ms, latency_ms, outcome ∈ {completed, client_disconnected, upstream_aborted, upstream_error})`，M2 仅结构化日志输出（`event=proxy_result`，含 `request_id`、**服务端生成的 `internal_request_id`(uuid4)**、`model`、`channel_id`、`tenant_id`、`api_key_id`、`stream`、`ttft_ms`、`latency_ms`、`status`、`outcome`，**不含任何密钥与消息内容**）。TTFT 定义为“网关发起上游请求 → 收到上游第一个 chunk”的毫秒数。
+- **出站安全（SSRF，对应强约束 6）**：`httpx` 使用自定义 `httpcore` 网络后端，在**连接时**对 DNS 解析出的每个 IP 复用 `core/proxy/url_policy.py` 的策略校验（任何环境封禁链路本地/元数据网段；`allow_private_upstream_urls=false` 时再封禁回环/私网），并**直接连接已校验的 IP**（TLS SNI 与 Host 仍用原主机名），杜绝 DNS rebinding 竞态。禁止跟随重定向。
+- **超时与连接池**：全局共享 `httpx.AsyncClient`（lifespan 创建/关闭，连接池上限可配）；连接超时、首包超时 = `channel.timeout_ms`，流式中相邻 chunk 的读超时可配（默认 120s）。
+- **请求体上限**：数据面 `/v1/*` 使用独立的 `max_chat_body_bytes`（默认 8 MiB，Settings 项），管理端仍用 `max_request_body_bytes`（1 MiB）。
+- **`GET /v1/models`**：需鉴权；返回 OpenAI 格式 `{"object":"list","data":[{"id":<logical_model>,"object":"model","created":<ts>,"owned_by":"fluxgate"}]}`，仅包含存在启用渠道映射的逻辑模型，按名称升序。
+- **文件所有权**：任务 A（Mock）：`mock_upstream/**`、`Dockerfile`/`docker-compose.yml` 中 mock 相关部分、其测试；任务 B（数据面）：`src/fluxgate/api/v1/**`、`core/auth/key_authenticator.py`、`core/router/**`、`core/proxy/**`（含 `adapters/`、`stream_proxy.py`、新增网络后端）、`api/deps.py` 与 `main.py` 中数据面所需最小改动、`config.py` 新增 `max_chat_body_bytes` 等配置、请求体上限中间件按路径区分、对应测试。两任务互不修改对方文件。
+
 ---
 
 ## 7. 存储层设计
