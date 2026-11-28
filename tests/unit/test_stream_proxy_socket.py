@@ -6,11 +6,12 @@
 """
 
 import asyncio
+import gc
 import json
 import logging
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -38,13 +39,17 @@ from fluxgate.config import Settings
 from fluxgate.core.proxy.adapters import OpenAICompatAdapter
 from fluxgate.core.proxy.safe_network import PoolStats, create_upstream_client, get_pool_stats
 from fluxgate.core.proxy.stream_proxy import (
+    _BACKGROUND_TASKS,
     UPSTREAM_INTERRUPTED_EVENT,
     Outcome,
     ProxyContext,
     ProxyLimits,
     ProxyResponse,
     StreamResult,
+    _on_background_done,
     _RunState,
+    _wait_for_disconnect,
+    drain_background_tasks,
 )
 from fluxgate.logging import JsonLogFormatter
 
@@ -154,7 +159,13 @@ def _payload(*, stream: bool, **extra: Any) -> dict[str, Any]:
 _EMPTY = PoolStats(total=0, idle=0, borrowed=0)
 
 
-def _direct_response(env: Env, *, stream: bool = True, **limit_overrides: Any) -> ProxyResponse:
+def _direct_response(
+    env: Env,
+    *,
+    stream: bool = True,
+    on_result: Callable[[StreamResult], Awaitable[None]] | None = None,
+    **limit_overrides: Any,
+) -> ProxyResponse:
     """不经 HTTP 路由、直接驱动 ASGI 的 ProxyResponse（用于注入自定义 send/receive）。"""
     upstream = OpenAICompatAdapter().build_request(
         base_url=env.upstream.base_url,
@@ -168,7 +179,7 @@ def _direct_response(env: Env, *, stream: bool = True, **limit_overrides: Any) -
         upstream=upstream,
         ctx=ctx,
         limits=ProxyLimits(3.0, 5.0, 5.0, 1 << 20, 1 << 20, **limit_overrides),
-        on_result=lambda r: _append(env.results, r),
+        on_result=on_result if on_result is not None else (lambda r: _append(env.results, r)),
     )
 
 
@@ -877,3 +888,139 @@ async def test_proxy_result_log_marks_upstream_aborted(
     (record,) = [r for r in caplog.records if getattr(r, "event", None) == "proxy_result"]
     assert rec(record, "outcome") == "upstream_aborted"
     assert record.levelno == logging.WARNING
+
+
+# --------------------------------------------------------------------------- 一般-1：收尾与停机
+
+
+async def test_wait_for_disconnect_treats_oserror_as_disconnect() -> None:
+    async def broken_receive() -> dict[str, Any]:
+        raise ConnectionResetError("reset by peer")
+
+    state = _RunState(t0=time.monotonic())
+    await asyncio.wait_for(_wait_for_disconnect(broken_receive, state), 1.0)
+    assert state.client_gone
+
+    sent_disconnect = _RunState(t0=time.monotonic())
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.disconnect"}
+
+    await _wait_for_disconnect(receive, sent_disconnect)
+    assert sent_disconnect.client_gone
+
+
+@pytest.mark.parametrize("exc_type", [OSError, RuntimeError], ids=["oserror", "runtimeerror"])
+async def test_receive_failure_leaves_no_unretrieved_task_exception(
+    env: Env, exc_type: type[Exception]
+) -> None:
+    loop = asyncio.get_running_loop()
+    problems: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _loop, context: problems.append(context))
+    try:
+        env.upstream.behavior = Behavior(endless_event=b'data: {"choices":[]}\n\n')
+        response = _direct_response(env)
+
+        async def receive() -> dict[str, Any]:
+            await asyncio.sleep(0.2)
+            raise exc_type("receive channel broke")
+
+        async def send(message: dict[str, Any]) -> None:
+            return None
+
+        await asyncio.wait_for(response({"type": "http", "state": {}}, receive, send), 5.0)  # type: ignore[arg-type]
+        for _ in range(3):
+            gc.collect()
+            await asyncio.sleep(0)
+        assert problems == []  # 没有 “Task exception was never retrieved”
+        (result,) = await env.wait_results(1)
+        assert result.outcome is Outcome.CLIENT_DISCONNECTED
+        assert await env.upstream.wait_disconnect(1.0)  # receive 失效 = 断开：上游连接被关闭
+    finally:
+        loop.set_exception_handler(None)
+
+
+async def test_failed_background_finalize_is_logged_and_never_left_unretrieved(
+    env: Env, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    loop = asyncio.get_running_loop()
+    problems: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _loop, context: problems.append(context))
+    response = _direct_response(env)
+
+    async def broken_finalize(_state: _RunState) -> None:
+        await asyncio.sleep(0.05)
+        raise RuntimeError("finalize exploded")
+
+    monkeypatch.setattr(response, "_finalize", broken_finalize)
+    try:
+        with caplog.at_level(logging.ERROR, logger="fluxgate.core.proxy.stream_proxy"):
+            waiter = asyncio.ensure_future(
+                response._finalize_shielded(_RunState(t0=time.monotonic()))  # noqa: SLF001
+            )
+            await asyncio.sleep(0)
+            waiter.cancel()  # 外层被取消：之后没有任何人 await 收尾任务
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            assert await drain_background_tasks(2.0) == 0
+            for _ in range(3):
+                gc.collect()
+                await asyncio.sleep(0)
+        assert problems == []
+        assert any("finalize task failed" in record.getMessage() for record in caplog.records)
+    finally:
+        loop.set_exception_handler(None)
+
+
+async def test_drain_background_tasks_lets_inflight_finalizers_complete(env: Env) -> None:
+    """停机场景：连续取消在途流 → 收尾（含慢结算回调）仍必须在 drain 内完成，之后才能关资源。"""
+    env.upstream.behavior = Behavior(endless_event=b'data: {"choices":[]}\n\n')
+    settled: list[StreamResult] = []
+
+    async def slow_settle(result: StreamResult) -> None:
+        await asyncio.sleep(0.3)  # 模拟 M4 的 Redis/MySQL 结算
+        settled.append(result)
+
+    response = _direct_response(env, on_result=slow_settle)
+    sent: list[dict[str, Any]] = []
+    never = asyncio.Event()
+
+    async def receive() -> dict[str, Any]:
+        await never.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    task = asyncio.ensure_future(response({"type": "http", "state": {}}, receive, send))  # type: ignore[arg-type]
+    assert await wait_until(lambda: len(sent) >= 2, timeout=2.0)
+    task.cancel()
+    await asyncio.sleep(0.05)  # 收尾任务已启动并停在慢回调里
+    task.cancel()  # 停机时的二次取消：外层任务退出，但 shield 内的收尾继续在后台运行
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert settled == []  # 回调仍在后台运行
+    assert await drain_background_tasks(5.0) == 0
+    assert len(settled) == 1 and settled[0].outcome is Outcome.CLIENT_DISCONNECTED
+    await env.upstream_client.aclose()  # 排空之后才关闭资源（与 lifespan 顺序一致）
+    assert await env.upstream.wait_disconnect(1.0)
+
+
+async def test_drain_background_tasks_times_out_and_reports_unfinished(env: Env) -> None:
+    release = asyncio.Event()
+
+    async def blocked() -> None:
+        await release.wait()
+
+    blocker: asyncio.Future[None] = asyncio.ensure_future(blocked())
+    _BACKGROUND_TASKS.add(blocker)
+    blocker.add_done_callback(_on_background_done)
+    try:
+        started = time.monotonic()
+        assert await drain_background_tasks(0.1) == 1
+        assert 0.09 <= time.monotonic() - started < 1.0
+    finally:
+        release.set()
+        await blocker
+    assert await drain_background_tasks(0.1) == 0
+    assert blocker not in _BACKGROUND_TASKS

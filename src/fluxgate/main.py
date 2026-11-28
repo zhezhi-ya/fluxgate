@@ -18,6 +18,7 @@ from fluxgate.api.ops import router as ops_router
 from fluxgate.api.v1 import router as v1_router
 from fluxgate.config import get_settings
 from fluxgate.core.proxy.safe_network import create_upstream_client
+from fluxgate.core.proxy.stream_proxy import DEFAULT_DRAIN_TIMEOUT_S, drain_background_tasks
 from fluxgate.logging import setup_logging
 from fluxgate.storage.mysql.session import close_mysql, init_mysql
 from fluxgate.storage.redis.client import close_redis, init_redis
@@ -42,6 +43,8 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        # 先排空在途收尾任务（关闭上游 + 记录结果/结算回调），再关闭它们依赖的连接池
+        await drain_background_tasks(DEFAULT_DRAIN_TIMEOUT_S)
         await upstream_client.aclose()
         await close_redis(redis_client)
         await close_mysql(mysql_engine)

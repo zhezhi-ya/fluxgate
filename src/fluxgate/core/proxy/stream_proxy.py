@@ -75,6 +75,40 @@ _RETRY_AFTER_RE = re.compile(r"^\d{1,6}$")
 
 # 收尾任务的强引用：防止独立 Task 在完成前被 GC
 _BACKGROUND_TASKS: set["asyncio.Future[None]"] = set()
+# 停机时等待在途收尾任务（关闭上游 + 记录结果 + 结算回调）完成的默认上限（秒）
+DEFAULT_DRAIN_TIMEOUT_S = 15.0
+
+
+def _on_background_done(task: "asyncio.Future[None]") -> None:
+    """收尾任务结束回调：移出强引用集合，并消费其异常（外层被二次取消后无人 await 它）。"""
+    _BACKGROUND_TASKS.discard(task)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.error("Proxy finalize task failed", exc_info=exc)
+
+
+async def drain_background_tasks(timeout: float = DEFAULT_DRAIN_TIMEOUT_S) -> int:
+    """等待当前事件循环内所有在途收尾任务完成（最多 ``timeout`` 秒），返回仍未完成的数量。
+
+    网关停机（lifespan 的 ``finally``）必须**先**调用它，再关闭 upstream client / Redis / MySQL：
+    优雅停机时被取消的流会进入 shield 保护的收尾（M4 在此结算额度），若依赖的连接池已被提前关闭，
+    结算会失败。
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(timeout, 0.0)
+    while True:
+        pending = [t for t in _BACKGROUND_TASKS if not t.done() and t.get_loop() is loop]
+        if not pending:
+            return 0
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            logger.warning(
+                "Shutdown drain timed out with %d unfinished finalize task(s)", len(pending)
+            )
+            return len(pending)
+        await asyncio.wait(pending, timeout=remaining)
 
 
 class Outcome(StrEnum):
@@ -360,11 +394,16 @@ def log_proxy_result(ctx: ProxyContext, result: StreamResult, reason: str | None
     )
 
 
-async def _wait_for_disconnect(receive: Receive) -> None:
-    while True:
-        message = await receive()
-        if message["type"] == "http.disconnect":
-            return
+async def _wait_for_disconnect(receive: Receive, state: _RunState) -> None:
+    """等待客户端断开。``receive`` 报传输层 ``OSError`` 同样视作断开（连接已不可用）。"""
+    try:
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                break
+    except OSError:
+        pass
+    state.client_gone = True
 
 
 def record_non_stream_output(meter: StreamMeter, obj: object) -> None:
@@ -404,7 +443,7 @@ class ProxyResponse(Response):
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         state = _RunState(t0=time.monotonic())
         work = asyncio.ensure_future(self._run(scope, receive, send, state))
-        watcher = asyncio.ensure_future(_wait_for_disconnect(receive))
+        watcher = asyncio.ensure_future(_wait_for_disconnect(receive, state))
         try:
             await asyncio.wait({work, watcher}, return_when=asyncio.FIRST_COMPLETED)
         except asyncio.CancelledError:
@@ -417,9 +456,10 @@ class ProxyResponse(Response):
             await asyncio.gather(watcher, return_exceptions=True)
             work.result()
         else:
-            # 客户端已断开：取消代理任务，其 finally 会关闭上游连接并（shield 保护下）记录结果
+            # 客户端已断开（或 receive 异常）：取消代理任务，其 finally 会关闭上游连接并
+            # （shield 保护下）记录结果；watcher 的异常也在此检索，不留“未检索的任务异常”
             work.cancel()
-            await asyncio.gather(work, return_exceptions=True)
+            await asyncio.gather(work, watcher, return_exceptions=True)
 
     async def _run(self, scope: Scope, receive: Receive, send: Send, state: _RunState) -> None:
         try:
@@ -444,7 +484,7 @@ class ProxyResponse(Response):
     async def _finalize_shielded(self, state: _RunState) -> None:
         task: asyncio.Future[None] = asyncio.ensure_future(self._finalize(state))
         _BACKGROUND_TASKS.add(task)
-        task.add_done_callback(_BACKGROUND_TASKS.discard)
+        task.add_done_callback(_on_background_done)
         await asyncio.shield(task)
 
     async def _finalize(self, state: _RunState) -> None:
@@ -729,6 +769,7 @@ __all__ = [
     "StreamResult",
     "UPSTREAM_INTERRUPTED_EVENT",
     "classify_exception",
+    "drain_background_tasks",
     "log_proxy_result",
     "record_non_stream_output",
 ]
