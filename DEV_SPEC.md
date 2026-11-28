@@ -347,6 +347,48 @@ fluxgate/                              # 工作区根目录 (H:\Project\后端)
 - **`GET /v1/models`**：需鉴权；返回 OpenAI 格式 `{"object":"list","data":[{"id":<logical_model>,"object":"model","created":<ts>,"owned_by":"fluxgate"}]}`，仅包含存在启用渠道映射的逻辑模型，按名称升序。
 - **文件所有权**：任务 A（Mock）：`mock_upstream/**`、`Dockerfile`/`docker-compose.yml` 中 mock 相关部分、其测试；任务 B（数据面）：`src/fluxgate/api/v1/**`、`core/auth/key_authenticator.py`、`core/router/**`、`core/proxy/**`（含 `adapters/`、`stream_proxy.py`、新增网络后端）、`api/deps.py` 与 `main.py` 中数据面所需最小改动、`config.py` 新增 `max_chat_body_bytes` 等配置、请求体上限中间件按路径区分、对应测试。两任务互不修改对方文件。
 
+### 6.9 M3 契约：鉴权缓存 + 限流（v1.5 新增，M3 并行开发的唯一依据）
+
+**请求顺序**：`Key 鉴权（多级缓存）→ 解析请求体 → Token 估算 → Limiter.acquire（rate_limit.lua）→ select_channel → ProxyResponse`。`acquire` 之后的任何失败（选路 404、解密 503、首包前失败、断连、中途断流、正常结束）都必须释放并发租约（并按规则回补 TPM）；进程被强杀则靠租约 TTL 自愈。
+
+#### 6.9.1 鉴权缓存（`core/auth`，对外接口 `KeyAuthenticator.authenticate(raw_key) -> AuthContext` 保持不变）
+
+- **缓存内容是“事实”而非“结论”**：Key 事实 `{key_id, tenant_id, rpm_limit, tpm_limit, expires_at, is_active}` 与租户事实 `{status, concurrency_limit}` 分开缓存；`expires_at` 每次对当前时间判断，不缓存“是否过期”的结论。错误码语义与 M2 完全一致。
+- **L1**：进程内 TTL 缓存（`auth_l1_ttl_seconds=5`，`auth_l1_max_entries=10000`），分别以 `key_hash` 与 `tenant_id` 为键。**L1 的 TTL 从写入 L1 时起算，是一致性的兜底上界。**
+- **L2**：Redis JSON，`auth:apikey:{key_hash}`、`auth:tenant:{tenant_id}`；TTL = `auth_l2_ttl_seconds(1800)` + `random(0, auth_l2_jitter_seconds(300))`（防雪崩）。**防穿透**：不存在的 Key 写哨兵 `__NULL__`，TTL `auth_null_ttl_seconds(60)`；租户缺失按 Key 无效处理。
+- **防击穿**：进程内 Singleflight（同一 Key 同一时刻只有一个回源协程，其余等待其结果）+ Redis 短租约互斥锁 `auth:lock:{key_hash}`（`SET NX PX auth_fill_lock_ttl`，value 为随机 owner，释放使用 `safe_unlock.lua` 比对 owner）。未抢到锁者每 ≤20ms 轮询 L2，至多等待约 1s，仍未命中则退回直查 MySQL（不允许死等）。回源结果经 `auth_cache_fill.lua` 写入 L2。
+- **失效与“回填竞态”防护（关键）**：管理端失效统一走 `auth_invalidate.lua`，**一次原子调用**内完成：`DEL` 缓存 Key + `SET` 墓碑 `auth:inval:{key_hash}`（租户为 `auth:inval:tenant:{tenant_id}`），值为 Redis `TIME` 毫秒时间戳、TTL `auth_tombstone_ttl_seconds(60)` + `PUBLISH channel:cache_invalidate`。回源方在**读 MySQL 之前**先取 Redis `TIME` 得 `t0`，写 L2 时由 `auth_cache_fill.lua` 校验：若墓碑存在且其时间戳 ≥ `t0` 则**拒绝写入**。这保证“读到旧行的回源协程”不会把旧值写回 L2。所有时间戳统一取自 Redis `TIME`，避免多实例时钟漂移。
+- **Pub/Sub**：每个进程一个订阅任务（由 lifespan 管理，停机时先取消）；载荷 `{"type":"api_key","key_hash":"…"}` → 删 L1 对应 Key 事实；`{"type":"tenant","tenant_id":N}` → 删 L1 对应租户事实。订阅断线自动重连（指数退避，上限 5s），**每次重连成功后清空整个 L1**（期间消息可能丢失）。Pub/Sub 是 at-most-once，仅作加速，不承担一致性。
+- **管理端触发点**：`POST /admin/api-keys/{id}/revoke`、`PATCH /admin/api-keys/{id}` 改为调用 `auth_invalidate.lua`（载荷不变）；**`PATCH /admin/tenants/{id}`（status/concurrency_limit/name 变更）新增租户失效**。顺序固定为“先提交 MySQL，再失效 Redis”；Redis 失败仅告警，不影响 HTTP 结果（L1 TTL 兜底，L2 失效失败时的最坏窗口为 L2 TTL，必须在日志中以 WARNING 明确标注“cache invalidation failed”）。
+- **降级**：Redis 不可用 → 仅 L1 + 直查 MySQL（限频告警，**不得因此 5xx**）；MySQL 不可用且无缓存 → 503。
+- **一致性承诺（可测试）**：吊销 Key / 停用租户 / 改限额，在 **L1 TTL（5s）+ 小余量** 内于所有实例生效，即使 Pub/Sub 消息全部丢失。
+
+#### 6.9.2 限流（`core/ratelimit/limiter.py` + `rate_limit.lua`）
+
+- **维度归属**：RPM / TPM 按 API Key；并发活跃流按租户。时间一律取 Lua 内 `redis.call('TIME')`。
+- **`rate_limit.lua`**（单次调用、**全有或全无**：任一维度拒绝则不扣任何资源）：`KEYS = [rl:rpm:{key_id}, rl:tpm:{key_id}, conc:tenant:{tenant_id}]`，`ARGV = [request_id, rpm_limit, tpm_limit, est_tokens, concurrency_limit, lease_ttl_ms, window_ms]`；返回 `{code, retry_after_ms}`，`code`：0 通过、1 RPM、2 TPM、3 并发、4 单请求超过 TPM 桶容量（永远无法通过）。
+  - **RPM**：ZSET 滑动窗口（score=Redis 毫秒时间戳，member=request_id），先 `ZREMRANGEBYSCORE` 清窗口外成员再 `ZCARD`。
+  - **TPM**：令牌桶（Hash：`tokens`、`ts`），容量=`tpm_limit`，补充速率=`tpm_limit/60` 每秒，初始满；按 `est_tokens` 扣减。
+  - **并发**：ZSET 租约（member=request_id，score=过期毫秒时间戳），每次先清过期成员再 `ZCARD`；通过则写入 `now + lease_ttl_ms`。
+  - 各 Key 必须设置合理 `PEXPIRE`，闲置后自动消失。
+- **`rate_limit_release.lua`**：`KEYS=[conc:tenant:{tid}, rl:tpm:{key_id}]`，`ARGV=[request_id, refund_tokens, capacity]`：`ZREM` 租约；若 `refund_tokens>0` 且桶存在，`tokens = min(capacity, tokens + refund)`。**`rate_limit_renew.lua`**：仅当租约成员仍存在时刷新其 score 到 `now + lease_ttl_ms`（成员已被清理则不得复活）。
+- **租约**：`concurrency_lease_ttl_seconds=120`，流式期间每 `concurrency_lease_renew_interval_seconds=30` 续租一次（必须 < TTL/2，Settings 校验）；续租任务在所有结束路径上被取消；强杀进程后最多 TTL 内自愈。
+- **Token 估算**（`core/billing/tokenizer.py`，M4 复用）：`est_tokens = prompt_tokens_est + (max_tokens 或 rate_limit_default_max_tokens(1024))`。优先 `tiktoken`（`cl100k_base`），**加载失败（离线/无缓存）必须优雅退化**为保守的字符数启发式（按 `len/3` 向上取整并加每条消息固定开销），并只告警一次；大输入（> `tokenizer_offload_threshold_chars`）放入线程池，避免阻塞事件循环。
+- **回补**：结束时 `refund = est_tokens − actual_tokens`（`actual` = 上游 `usage.total_tokens`；无 usage 则用 `prompt_tokens_est + 对 output_text 的估算`；首包前失败或未产生输出则 `actual=0`）；仅 `refund>0` 时回补，**RPM 不回补**。
+- **拒绝响应**：HTTP 429，OpenAI 兼容错误体 `{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","param":"requests|tokens|concurrency","message":…}}`，带整数秒 `Retry-After`（≥1）；`code=4` 返回 429 `code="request_too_large"` 且**不带** `Retry-After`。
+- **Redis 故障策略**：`rate_limit_fail_open=true`（默认）时，限流后端不可用则放行并限频告警；为 `false` 时返回 503。不影响鉴权降级策略。
+- **新增 Settings**：`auth_l1_ttl_seconds=5`、`auth_l1_max_entries=10000`、`auth_l2_ttl_seconds=1800`、`auth_l2_jitter_seconds=300`、`auth_null_ttl_seconds=60`、`auth_fill_lock_ttl_seconds=5`、`auth_tombstone_ttl_seconds=60`、`concurrency_lease_ttl_seconds=120`、`concurrency_lease_renew_interval_seconds=30`、`rate_limit_default_max_tokens=1024`、`rate_limit_fail_open=true`、`tokenizer_offload_threshold_chars=20000`；须同步 `.env.example`、compose、README。
+
+#### 6.9.3 Lua 执行器（`storage/redis/lua_registry.py`，强约束 5）
+
+`LuaScriptRegistry(redis)`：进程级缓存脚本 SHA1，`await registry.run(name, keys=[…], args=[…])` 走 `EVALSHA`，遇 `NoScriptError` 自动 `SCRIPT LOAD` 并重试一次；脚本源码来自 `storage/redis/lua/*.lua`，**禁止热路径每次 `register_script`**。`balance_sync.py` 迁移到它。新增 Redis Key（补充 7.2）：`auth:tenant:{tenant_id}`、`auth:lock:{key_hash}`、`auth:inval:{key_hash}`、`auth:inval:tenant:{tenant_id}`。
+
+#### 6.9.4 M3 文件所有权
+
+- **任务 0（基础设施，先行）**：`storage/redis/lua_registry.py`、`lua/safe_unlock.lua`、`balance_sync.py` 迁移、`config.py` 新增上述全部 Settings（含校验）、`.env.example`/compose/README 同步、`tests/itest_support.py` 清理新增前缀、`pyproject.toml` 新增依赖。
+- **任务 A（鉴权缓存）**：`core/auth/{key_authenticator,auth_cache,invalidation_listener}.py`、`lua/{auth_cache_fill,auth_invalidate}.lua`、`api/admin/{api_keys,tenants}.py` 的失效改造、`main.py`/`api/deps.py` 中与监听任务/鉴权相关的最小改动及对应测试。
+- **任务 B（限流）**：`core/ratelimit/limiter.py`、`lua/{rate_limit,rate_limit_release,rate_limit_renew}.lua`、`core/billing/tokenizer.py`、`api/v1/chat.py` 集成、`core/proxy/stream_proxy.py` 中所需的最小生命周期钩子、`main.py` 中限流器单例的最小改动及对应测试。两任务互不修改对方文件；`main.py` 的冲突由统筹者合并时解决。
+
 ---
 
 ## 7. 存储层设计
