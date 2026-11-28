@@ -33,9 +33,9 @@ Copy-Item .env.example .env
 > - `APP_ENV` 支持 `dev`（默认）、`test`、`prod`。
 > - 当 `APP_ENV=prod` 时，`ADMIN_BOOTSTRAP_TOKEN` 与 `FERNET_KEY` 必须非空，且 `FERNET_KEY` 必须为合法的 32 字节 URL-safe Base64 密钥（可通过 `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` 生成），否则服务启动即拒绝构造配置。
 > - `prod` 还会**拒绝 `.env.example` 中的公开示例值**（`change-me-*` 形式的 Token/密钥，以及全零 Fernet Key），并**关闭** `/docs`、`/redoc`、`/openapi.json`（避免未授权方枚举 `/admin/*` 接口）。`dev`/`test` 不受影响。
-> - 渠道 `base_url` 的 SSRF 静态防护：任何环境拒绝链路本地/云元数据 IP 字面量（`169.254.0.0/16`、`fe80::/10`）、歧义数字主机与含 `..` 的路径；`ALLOW_PRIVATE_UPSTREAM_URLS`（`dev`/`test` 默认 `true`，`prod` 默认 `false`）为 `false` 时还会拒绝回环/私网/`localhost`。DNS 解析后的二次校验由 M2 出站层负责。
-> - 请求体大小限制：纯 ASGI 中间件同时检查 `Content-Length` 并对流式分块累计计数，超过 `MAX_REQUEST_BODY_BYTES`（默认 1 MiB）返回 `413`（OpenAI 兼容错误体）。应用关闭了尾斜杠重定向（`/admin/tenants/` 不再 `307`）。
-> - `docker-compose.yml` 的 `gateway` / `workers` 透传 `APP_ENV`（默认 `dev`）、连接池与 TTL 变量；`ADMIN_BOOTSTRAP_TOKEN` / `FERNET_KEY` **没有回退值**（留空时 dev 下 `/admin/*` 一律 401），请在 `.env` 或环境中显式提供。
+> - 渠道 `base_url` 的 SSRF 防护：任何环境拒绝链路本地/云元数据地址（`169.254.0.0/16`、`fe80::/10`、`100.100.100.200`、`fd00:ec2::254`，**含经 IPv4 映射、NAT64 `64:ff9b::/96`/`64:ff9b:1::/48`、SIIT、IPv4 兼容、6to4、Teredo 等 IPv6 方式内嵌的 IPv4**）、歧义数字主机与含 `..` 的路径；`ALLOW_PRIVATE_UPSTREAM_URLS`（`dev`/`test` 默认 `true`，`prod` 默认 `false`）为 `false` 时还会拒绝回环/私网/`localhost` 以及 NAT64 前缀本身。DNS 解析后的二次校验由网关出站层在**连接时**完成（详见下文“数据面”一节）。
+> - 请求体大小限制：纯 ASGI 中间件同时检查 `Content-Length` 并对流式分块累计计数，管理端 `/admin/*` 超过 `MAX_REQUEST_BODY_BYTES`（默认 1 MiB）、数据面 `/v1/*` 超过 `MAX_CHAT_BODY_BYTES`（默认 8 MiB）返回 `413`（OpenAI 兼容错误体）。应用关闭了尾斜杠重定向（`/admin/tenants/` 不再 `307`）。
+> - `docker-compose.yml` 的 `gateway` / `workers` 透传 `APP_ENV`（默认 `dev`）、连接池与 TTL 变量；`gateway` 还透传 `MAX_CHAT_BODY_BYTES` 与全部 `UPSTREAM_*` 数据面变量；`ADMIN_BOOTSTRAP_TOKEN` / `FERNET_KEY` **没有回退值**（留空时 dev 下 `/admin/*` 一律 401），请在 `.env` 或环境中显式提供。
 > - 当 `APP_ENV` 为 `dev` 或 `test` 且未配置管理员鉴权或 Token 为空时，所有 `/admin/*` 请求默认 fail-closed 返回 `401`。
 > - MySQL（`asyncmy` 驱动）与 Redis（`redis.asyncio`，`decode_responses=True`）连接池大小、超时、回收周期均可通过 `.env` 中的 `MYSQL_POOL_*` / `REDIS_*` 环境变量调整。
 
@@ -144,6 +144,85 @@ curl http://127.0.0.1:8001/mock/stats
 curl -X POST http://127.0.0.1:8001/mock/reset
 ```
 
+### 5. 数据面（M2：OpenAI 兼容代理）
+
+M2 提供 OpenAI Chat Completions 兼容的数据面（契约见 `DEV_SPEC.md` 6.8）。**不含**限流、计费、缓存、熔断与重试（分别属 M3/M4/M5）。
+
+#### 接口与调用方式
+
+| 接口 | 说明 |
+| :--- | :--- |
+| `POST /v1/chat/completions` | 同步 JSON 与 SSE 流式（`stream=true`）透传；`model` 为**逻辑模型名**，网关按渠道映射替换为上游模型名 |
+| `GET /v1/models` | 返回存在启用渠道映射的逻辑模型（按名称升序，`owned_by="fluxgate"`） |
+
+- **鉴权**：`Authorization: Bearer fg-...`（由管理端 `POST /admin/tenants/{id}/api-keys` 签发）。缺失/格式错误/未知/已吊销 → `401 invalid_api_key`（消息完全相同，不泄露 Key 是否存在）；已过期 → `401 api_key_expired`；租户停用 → `403 tenant_suspended`。鉴权与渠道选择各用独立短会话，流式期间不占用 MySQL 连接。
+- **客户端 `base_url` 约定**：官方 SDK 使用 `base_url="http://<gateway>:8000/v1"`，例如：
+
+  ```python
+  from openai import OpenAI
+
+  client = OpenAI(api_key="fg-...", base_url="http://127.0.0.1:8000/v1")
+  for chunk in client.chat.completions.create(
+      model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}], stream=True
+  ):
+      print(chunk.choices[0].delta.content or "", end="")
+  ```
+
+- **渠道 `base_url` 约定**（管理端 `POST /admin/channels`）：填写上游 API 根地址，不含 `/chat/completions`。路径为空（如 `http://mock:8001`）时网关补 `/v1/chat/completions`；已带路径（如 `https://api.deepseek.com/v1`）时补 `/chat/completions`。只允许 `http`/`https`，不得含用户信息、查询串、片段或 `..` 路径段；非 ASCII 主机名会先做 IDNA 归一化（全角句号等被还原为 `.`，无法归一化则拒绝）后存储。渠道密钥只在网关内解密并写入上游 `Authorization` 头，**客户端的任何请求头都不会透传到上游**；解密失败/主密钥缺失 → `503`。
+- **请求体**：仅白名单字段会转发（`messages`、`stream`、`stream_options`、`max_tokens`、`temperature`、`top_p`、`stop`、`n`、`presence_penalty`、`frequency_penalty`、`user`、`seed`、`tools`、`tool_choice`、`response_format`）；`stream=true` 时强制 `stream_options.include_usage=true`；校验失败返回 OpenAI 兼容 `422`（不回显请求内容）；超过 `MAX_CHAT_BODY_BYTES` 返回 `413`。
+- **响应**：流式响应头含 `Content-Type: text/event-stream`、`Cache-Control: no-cache`、`X-Accel-Buffering: no`、`X-Request-ID`；非流式同样带 `Cache-Control: no-cache` 与 `X-Request-ID`。SSE 事件按上游字节原样逐 chunk 转发（不重新序列化 JSON），非流式不改写上游返回的 `model`。网关只在**读到上游第一个 SSE 数据事件之后**才向客户端返回 `200`。
+- `[DONE]` 之后的字节**一律不转发并丢弃**，也不参与用量计量，保证无论上游字节如何被 TCP 切分，转发内容与计量结果都相同。
+
+#### 首包前错误映射
+
+首包前（尚未向客户端发出 `200`）的失败一律映射为 HTTP 错误响应；错误体使用固定文案，**永不包含**上游原文中的密钥或内部地址。
+
+| 上游表现 | 客户端收到 | `error.code` |
+| :--- | :--- | :--- |
+| `429` | `429`（透传纯数字的 `Retry-After`） | `upstream_rate_limited` |
+| `401` / `403` / `407`（拒绝的是网关配置的渠道密钥） | `502` | `upstream_error` |
+| 其他 `4xx` | 同状态码（错误体清洗） | `upstream_client_error` |
+| `5xx`、连接失败、协议错误（含非 SSE 的 `Content-Type`、空流、首事件为错误对象、首个事件前缓冲超限、非流式非 JSON/过大） | `502` | `upstream_error` |
+| 连接/首包超过渠道 `timeout_ms` | `504` | `upstream_timeout` |
+| 上游连接池耗尽（`UPSTREAM_POOL_TIMEOUT_SECONDS`） | `503` | `upstream_unavailable` |
+| 无可用渠道/模型映射 | `404` | `model_not_found` |
+
+#### 首包后断流语义（SDK 可见的截断）
+
+HTTP `200` 与已发出的数据无法撤回，而官方 SDK 对“缺少 `[DONE]` 的正常 EOF”不会报错，会把被截断的回复当成完整回复。因此上游在首包之后中途断开/停滞（`UPSTREAM_STREAM_READ_TIMEOUT_SECONDS`）/协议错误（超长 SSE 行或事件）时，网关在安全结束客户端流**之前**，先发一个**脱敏**的 SSE 错误事件，**不发 `[DONE]`**，再正常结束响应：
+
+```text
+data: {"error":{"message":"The upstream stream was interrupted.","type":"upstream_error","code":"upstream_aborted"}}
+
+```
+
+官方 `openai` SDK 的流迭代会因此抛出 `openai.APIError`（`code == "upstream_aborted"`）。已转发的字节若停在事件中间，网关先补 `\n\n` 使错误事件独立成帧。客户端已断开时不再尝试写错误事件；写错误事件失败不影响收尾。日志（`event=proxy_result`，`outcome=upstream_aborted`/`upstream_error`）、上游连接回收与 `StreamResult` 与此前完全一致。
+
+客户端侧：断开连接 → 上游连接在 ≤1s 内被关闭（`outcome=client_disconnected`）；向客户端写入有写超时（`UPSTREAM_CLIENT_WRITE_TIMEOUT_SECONDS`，默认 60 秒），慢读/半开死连接超时后同样按 `client_disconnected` 收尾并立即释放上游连接。收尾（关闭上游 + 记录结果）在 `asyncio.shield` 保护的独立任务里完成；网关停机时 lifespan **先排空**在途收尾任务，再关闭 upstream client / Redis / MySQL。
+
+#### 出站 SSRF 防护
+
+- 管理端写入渠道时做静态校验，数据面连接时再次校验，**二者复用同一套策略函数**（`core/proxy/url_policy.py`）。
+- 出站 `httpx` 客户端使用自定义 `httpcore` 网络后端：连接时自行解析 DNS，对解析出的**每个** IP 校验（任一非法即整体拒绝），再**直接连接已校验的 IP 字面量**（TLS SNI 与 `Host` 仍用原主机名），因此没有 DNS rebinding 竞态。传输层直接继承 `httpx.AsyncBaseTransport` 并自持连接池，不存在“回退到无守卫连接池”的路径。
+- 禁止跟随重定向、不读取环境代理、禁止 Unix Socket。
+- 任何环境都拒绝链路本地/元数据地址（含 IPv6 内嵌的 IPv4，见上文）；`ALLOW_PRIVATE_UPSTREAM_URLS=false`（`prod` 默认）时再拒绝回环/私网/`localhost` 及 NAT64 前缀本身。
+
+#### 数据面相关配置
+
+| 环境变量 | 默认 | 说明 |
+| :--- | :--- | :--- |
+| `MAX_CHAT_BODY_BYTES` | `8388608` | `/v1/*` 请求体上限（字节） |
+| `UPSTREAM_POOL_MAX_CONNECTIONS` | `1000` | 上游连接池最大连接数（全进程共享） |
+| `UPSTREAM_POOL_MAX_KEEPALIVE` | `200` | 最大保活（空闲）连接数 |
+| `UPSTREAM_KEEPALIVE_EXPIRY_SECONDS` | `30.0` | 空闲连接过期时间 |
+| `UPSTREAM_POOL_TIMEOUT_SECONDS` | `10.0` | 等待空闲连接超时（超时返回 `503`） |
+| `UPSTREAM_STREAM_READ_TIMEOUT_SECONDS` | `120.0` | 流式相邻 chunk 的读超时（首包超时由渠道 `timeout_ms` 决定） |
+| `UPSTREAM_CLIENT_WRITE_TIMEOUT_SECONDS` | `60.0` | 向客户端写出的写超时 |
+| `UPSTREAM_MAX_SSE_LINE_BYTES` | `1048576` | 单条 SSE 行/事件上限；首个数据事件之前的缓冲上限为其 2 倍 |
+| `UPSTREAM_MAX_RESPONSE_BYTES` | `16777216` | 非流式上游响应体上限 |
+
+以上变量均已写入 `.env.example` 与 `docker-compose.yml` 的 `gateway` 环境（有测试保证三处同步）。
+
 ---
 
 ## 代码检查与测试
@@ -161,8 +240,8 @@ mypy src tests mock_upstream
 # 运行单元测试（无需启动 Docker 依赖）
 pytest -m "not integration and not e2e"
 
-# 运行集成测试（需先通过 dev_up.ps1 启动真实 MySQL 8.0 与 Redis 7）
-pytest -m integration
+# 运行集成与端到端测试（需先通过 dev_up.ps1 启动真实 MySQL 8.0 与 Redis 7；含官方 openai SDK 联调）
+pytest -m "integration or e2e"
 ```
 
 > **集成测试约定**：会话开始时自动 `alembic upgrade head`，用例间只按表 `DELETE` 业务数据、只清理测试使用的 Redis Key 前缀（`quota:`/`auth:`/`channel:`/`test:`，不执行 `flushdb`），**不会**在结束时 `downgrade base`——跑完后本地库仍在 head 可直接启动网关；仅 `test_storage_and_migrations.py` 的迁移专项测试会回退/重建，并在结束后恢复到 head。连接串取自 `MYSQL_DSN` / `REDIS_URL`（CI 的 `integration` 作业使用 `services` 启动的 `mysql:8.0` 与 `redis:7`）。
