@@ -9,18 +9,22 @@
   出的**每一个** IP 复用 ``validate_upstream_host`` 校验（任一非法即整体拒绝），再**直接连接已校验的
   IP 字面量**（后续 ``start_tls`` 仍由 httpcore 用原主机名做 SNI/证书校验，HTTP ``Host`` 头也保持
   原主机名）。校验与连接之间不存在第二次解析，因此没有 rebinding 竞态。
-- ``GuardedAsyncTransport``：使用上述后端的 ``httpx`` 传输层（httpx 公共 API 不允许注入网络后端，
-  这里自行构造 ``httpcore.AsyncConnectionPool``），并提供连接池统计供测试/观测。
-- ``create_upstream_client``：创建全局共享的 ``httpx.AsyncClient``（不跟随重定向、不读环境代理）。
+- ``GuardedAsyncTransport``：使用上述后端的 ``httpx`` 传输层。直接继承 httpx 公开扩展基类
+  ``AsyncBaseTransport`` 并自行持有带守卫后端的 ``httpcore.AsyncConnectionPool``（httpx 公共 API
+  不允许注入网络后端）；不调用 ``AsyncHTTPTransport.__init__``、不覆写 httpx 私有属性，
+  因此不存在“回退到无守卫连接池”的可能（fail-closed）。同时提供连接池统计供测试/观测。
+- ``create_upstream_client``：创建全局共享的 ``UpstreamClient``（``httpx.AsyncClient`` 子类，
+  固定使用守卫传输层并公开 ``guarded_transport``；不跟随重定向、不读环境代理）。
 
 被拒绝时抛出 ``UpstreamAddressBlockedError``（``httpcore.ConnectError`` 子类，经 httpx 映射为
 ``httpx.ConnectError``，``__cause__`` 链上可识别）。其消息**不包含**被拒绝的内部地址。
 """
 
 import asyncio
+import contextlib
 import socket
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Iterator
 from dataclasses import dataclass
 
 import httpcore
@@ -139,13 +143,64 @@ class PoolStats:
     borrowed: int
 
 
-class GuardedAsyncTransport(httpx.AsyncHTTPTransport):
-    """``httpx`` 传输层：连接经 ``SSRFGuardedBackend``，不走任何代理。
+class _ResponseStream(httpx.AsyncByteStream):
+    """把 httpcore 响应流适配为 httpx 的 ``AsyncByteStream``（读取/关闭时映射异常）。"""
 
-    ``httpx.AsyncHTTPTransport`` 的公共构造参数不能指定 httpcore 网络后端，因此在父类构造完成后用带
-    守卫后端的连接池替换其 ``_pool``（父类构造出的原池尚未发生任何连接，直接丢弃）。
-    ``tests/unit/test_safe_network.py`` 有用例断言真实请求确实经过守卫后端，升级 httpx 后若该
-    私有属性变化会立即暴露。
+    def __init__(self, httpcore_stream: AsyncIterable[bytes]) -> None:
+        self._httpcore_stream = httpcore_stream
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        with _map_httpcore_exceptions():
+            async for part in self._httpcore_stream:
+                yield part
+
+    async def aclose(self) -> None:
+        aclose = getattr(self._httpcore_stream, "aclose", None)
+        if aclose is not None:
+            with _map_httpcore_exceptions():
+                await aclose()
+
+
+# httpcore 异常 → httpx 公共异常（与 httpx 自带映射一致；多个匹配时取最具体者）
+_EXCEPTION_MAP: tuple[tuple[type[Exception], type[httpx.HTTPError]], ...] = (
+    (httpcore.TimeoutException, httpx.TimeoutException),
+    (httpcore.ConnectTimeout, httpx.ConnectTimeout),
+    (httpcore.ReadTimeout, httpx.ReadTimeout),
+    (httpcore.WriteTimeout, httpx.WriteTimeout),
+    (httpcore.PoolTimeout, httpx.PoolTimeout),
+    (httpcore.NetworkError, httpx.NetworkError),
+    (httpcore.ConnectError, httpx.ConnectError),
+    (httpcore.ReadError, httpx.ReadError),
+    (httpcore.WriteError, httpx.WriteError),
+    (httpcore.ProxyError, httpx.ProxyError),
+    (httpcore.UnsupportedProtocol, httpx.UnsupportedProtocol),
+    (httpcore.ProtocolError, httpx.ProtocolError),
+    (httpcore.LocalProtocolError, httpx.LocalProtocolError),
+    (httpcore.RemoteProtocolError, httpx.RemoteProtocolError),
+)
+
+
+@contextlib.contextmanager
+def _map_httpcore_exceptions() -> Iterator[None]:
+    try:
+        yield
+    except Exception as exc:
+        mapped: type[httpx.HTTPError] | None = None
+        for from_exc, to_exc in _EXCEPTION_MAP:
+            if isinstance(exc, from_exc) and (mapped is None or issubclass(to_exc, mapped)):
+                mapped = to_exc
+        if mapped is None:
+            raise
+        raise mapped(str(exc)) from exc
+
+
+class GuardedAsyncTransport(httpx.AsyncBaseTransport):
+    """``httpx`` 传输层：所有出站连接都经 ``SSRFGuardedBackend``，不走任何代理。
+
+    直接继承 httpx 的**公开扩展基类** ``AsyncBaseTransport`` 并**自行持有**使用守卫后端的
+    ``httpcore.AsyncConnectionPool``：不调用 ``AsyncHTTPTransport.__init__``（不会先建出一个
+    无守卫连接池），也不覆写 httpx 的任何私有属性。因此 httpx 内部实现变化不可能让流量
+    悄悄回退到无守卫的连接池——要么经守卫后端，要么根本无法发请求（fail-closed）。
     """
 
     def __init__(
@@ -155,7 +210,6 @@ class GuardedAsyncTransport(httpx.AsyncHTTPTransport):
         limits: httpx.Limits,
         verify: bool = True,
     ) -> None:
-        super().__init__(verify=verify, trust_env=False, limits=limits)
         self.backend = backend
         self._pool = httpcore.AsyncConnectionPool(
             ssl_context=httpx.create_ssl_context(verify=verify, trust_env=False),
@@ -166,6 +220,33 @@ class GuardedAsyncTransport(httpx.AsyncHTTPTransport):
             http2=False,
             network_backend=backend,
         )
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        assert isinstance(request.stream, httpx.AsyncByteStream)
+        pool_request = httpcore.Request(
+            method=request.method,
+            url=httpcore.URL(
+                scheme=request.url.raw_scheme,
+                host=request.url.raw_host,
+                port=request.url.port,
+                target=request.url.raw_path,
+            ),
+            headers=request.headers.raw,
+            content=request.stream,
+            extensions=request.extensions,
+        )
+        with _map_httpcore_exceptions():
+            response = await self._pool.handle_async_request(pool_request)
+        assert isinstance(response.stream, AsyncIterable)
+        return httpx.Response(
+            status_code=response.status,
+            headers=response.headers,
+            stream=_ResponseStream(response.stream),
+            extensions=response.extensions,
+        )
+
+    async def aclose(self) -> None:
+        await self._pool.aclose()
 
     def pool_stats(self) -> PoolStats:
         total = idle = borrowed = 0
@@ -180,13 +261,29 @@ class GuardedAsyncTransport(httpx.AsyncHTTPTransport):
         return PoolStats(total=total, idle=idle, borrowed=borrowed)
 
 
+class UpstreamClient(httpx.AsyncClient):
+    """全局共享的上游 HTTP 客户端：固定使用 ``GuardedAsyncTransport``，并公开引用它。"""
+
+    def __init__(self, transport: GuardedAsyncTransport) -> None:
+        super().__init__(
+            transport=transport,
+            follow_redirects=False,
+            trust_env=False,
+            timeout=httpx.Timeout(None),
+        )
+        self.guarded_transport = transport
+
+    def pool_stats(self) -> PoolStats:
+        return self.guarded_transport.pool_stats()
+
+
 def create_upstream_client(
     settings: Settings,
     *,
     resolver: Resolver | None = None,
     inner_backend: httpcore.AsyncNetworkBackend | None = None,
     verify: bool = True,
-) -> httpx.AsyncClient:
+) -> UpstreamClient:
     """创建全局共享的上游 ``httpx.AsyncClient``（lifespan 内创建/关闭）。
 
     - 连接池上限、保活参数来自 ``Settings``；
@@ -205,19 +302,13 @@ def create_upstream_client(
         inner=inner_backend,
     )
     transport = GuardedAsyncTransport(backend=backend, limits=limits, verify=verify)
-    return httpx.AsyncClient(
-        transport=transport,
-        follow_redirects=False,
-        trust_env=False,
-        timeout=httpx.Timeout(None),
-    )
+    return UpstreamClient(transport)
 
 
 def get_pool_stats(client: httpx.AsyncClient) -> PoolStats | None:
-    """读取 ``create_upstream_client`` 创建的客户端的连接池统计（其他传输层返回 None）。"""
-    transport: object = getattr(client, "_transport", None)
-    if isinstance(transport, GuardedAsyncTransport):
-        return transport.pool_stats()
+    """读取 ``create_upstream_client`` 创建的客户端的连接池统计（其他客户端返回 None）。"""
+    if isinstance(client, UpstreamClient):
+        return client.pool_stats()
     return None
 
 
@@ -227,6 +318,7 @@ __all__ = [
     "Resolver",
     "SSRFGuardedBackend",
     "UpstreamAddressBlockedError",
+    "UpstreamClient",
     "create_upstream_client",
     "default_resolver",
     "get_pool_stats",
