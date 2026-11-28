@@ -31,8 +31,8 @@ jobs:
       - name: Check Ruff formatting
         run: ruff format --check .
 
-      - name: Run Mypy type checker (src + tests)
-        run: mypy src tests
+      - name: Run Mypy type checker (src + tests + mock_upstream)
+        run: mypy src tests mock_upstream
 
       - name: Run unit tests
         run: pytest -m "not integration and not e2e"
@@ -103,5 +103,7 @@ jobs:
       - name: Run Alembic migrations (upgrade head)
         run: alembic upgrade head
 
-      - name: Run integration tests
-        run: pytest -m integration
+      # e2e（真实 TCP：mock_upstream CLI / 官方 openai SDK 等）同样依赖 MySQL/Redis 或本机端口，
+      # 与 integration 同作业运行，避免 `-m integration` 漏掉 e2e 标记的用例。
+      - name: Run integration and e2e tests
+        run: pytest -m "integration or e2e"

@@ -22,9 +22,10 @@ def _run_commands(job: dict[str, Any]) -> list[str]:
     return [str(step["run"]).strip() for step in job["steps"] if "run" in step]
 
 
-def test_lint_job_type_checks_src_and_tests(workflow: dict[str, Any]) -> None:
+def test_lint_job_type_checks_src_tests_and_mock_upstream(workflow: dict[str, Any]) -> None:
     commands = _run_commands(workflow["jobs"]["lint-and-unit"])
-    assert "mypy src tests" in commands
+    assert "mypy src tests mock_upstream" in commands
+    assert "mypy src tests" not in commands  # 位置参数会覆盖 pyproject 的 files，漏检 mock_upstream
     assert 'pytest -m "not integration and not e2e"' in commands
 
 
@@ -43,6 +44,21 @@ def test_integration_job_uses_mysql_and_redis_services_and_migrates_before_pytes
 
     commands = _run_commands(job)
     upgrade = commands.index("alembic upgrade head")
-    pytest_run = commands.index("pytest -m integration")
+    pytest_run = commands.index('pytest -m "integration or e2e"')
     assert upgrade < pytest_run
     assert any("appendonly" in command for command in commands[:upgrade])  # AOF 开启
+
+
+def test_every_pytest_marker_is_executed_by_some_ci_job(workflow: dict[str, Any]) -> None:
+    """严重-4：unit / integration / e2e 三类标记都必须被某个 CI 作业实际执行。"""
+    pytest_commands = [
+        command
+        for job in workflow["jobs"].values()
+        for command in _run_commands(job)
+        if command.startswith("pytest")
+    ]
+    joined = " ".join(pytest_commands)
+    assert "integration" in joined and "e2e" in joined
+    integration_job = _run_commands(workflow["jobs"]["integration"])
+    assert 'pytest -m "integration or e2e"' in integration_job
+    assert "pytest -m integration" not in integration_job
