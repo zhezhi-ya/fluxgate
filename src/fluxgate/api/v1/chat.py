@@ -1,30 +1,44 @@
-"""``POST /v1/chat/completions``（DEV_SPEC 6.8）。
+"""``POST /v1/chat/completions``（DEV_SPEC 6.8、6.9）。
 
-Key 鉴权 → 渠道选择 → 构造上游请求 → SSE/JSON 代理。
+请求处理顺序（严格遵循 DEV_SPEC 6.9）：
+Key 鉴权 → 解析请求体 → Token 估算 → ``Limiter.acquire`` → ``select_channel`` → ``ProxyResponse``。
 
 注意事项：
-
 - 只使用 **Key 鉴权**（不挂管理员鉴权）；鉴权依赖先于请求体解析与校验（无 Key 的坏 JSON 返回
   401 而不是 422，因此请求体由处理函数在鉴权之后手动解析）。
 - 鉴权与渠道选择各用**独立短会话**，查询完立即归还 MySQL 连接，绝不在流式响应期间占用。
 - 渠道密钥仅在本函数内解密并只写入上游 ``Authorization`` 头；解密失败 / 主密钥缺失 → 503（不泄密）。
-- 返回 ``ProxyResponse``：上游请求、首包前判定、透传、断连处理、收尾均在其 ASGI 调用内完成。
+- **限流租约生命周期**：``acquire`` 使用服务端生成的 ``internal_request_id``（强约束 1）；
+  ``ProxyResponse`` 构造完成前若发生任何异常（如 404、503 解密/数据库故障、取消），由本函数
+  立即释放租约并全额回补预估 TPM（``actual=0``）；``ProxyResponse`` 接管后由伴随任务周期续租，
+  并在 ``asyncio.shield`` 保护的收尾中释放租约、按 ``max(0, est - actual)`` 回补 TPM。
 """
 
 import uuid
+from typing import Any
 
+import httpx
 from fastapi import APIRouter, Request
 from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.responses import Response
 
-from fluxgate.api.deps import AuthContextDep, SessionFactoryDep, UpstreamClientDep
+from fluxgate.api.deps import AuthContextDep, LimiterDep, SessionFactoryDep, UpstreamClientDep
 from fluxgate.api.v1.schemas import ChatCompletionRequest
-from fluxgate.config import get_settings
+from fluxgate.config import Settings, get_settings
+from fluxgate.core.auth.key_authenticator import AuthContext
+from fluxgate.core.billing.tokenizer import estimate_prompt_tokens
 from fluxgate.core.crypto import decrypt_secret
 from fluxgate.core.proxy.adapters import get_adapter
-from fluxgate.core.proxy.stream_proxy import ProxyContext, ProxyLimits, ProxyResponse
+from fluxgate.core.proxy.stream_proxy import (
+    ProxyContext,
+    ProxyLimits,
+    ProxyResponse,
+    StreamResult,
+)
+from fluxgate.core.ratelimit.limiter import Lease
 from fluxgate.core.router import select_channel
 from fluxgate.errors import ServiceUnavailableError
 from fluxgate.logging import request_id_ctx_var
@@ -70,10 +84,55 @@ async def create_chat_completion(
     auth: AuthContextDep,
     client: UpstreamClientDep,
     session_factory: SessionFactoryDep,
+    limiter: LimiterDep,
 ) -> Response:
     """OpenAI 兼容的对话补全接口（同步 JSON 与 SSE 流式）。"""
     body = await _parse_body(request)
     settings = get_settings()
+    payload = body.to_payload()
+
+    prompt_est = await estimate_prompt_tokens(payload["messages"], tools=payload.get("tools"))
+    max_out = (
+        body.max_tokens if body.max_tokens is not None else settings.rate_limit_default_max_tokens
+    )
+    est_tokens = prompt_est + max_out
+
+    # 服务端生成的唯一内部请求标识（DEV_SPEC 第 9 章强约束 1，禁止使用客户端 X-Request-ID）
+    internal_request_id = str(uuid.uuid4())
+    lease = await limiter.acquire(auth, internal_request_id, est_tokens)
+
+    try:
+        return await _build_proxy_response(
+            request=request,
+            auth=auth,
+            client=client,
+            session_factory=session_factory,
+            settings=settings,
+            body=body,
+            payload=payload,
+            internal_request_id=internal_request_id,
+            lease=lease,
+            prompt_est=prompt_est,
+        )
+    except BaseException:
+        # ProxyResponse 接管前的任何异常（404/503/取消等）：actual=0，全额回补预估 TPM 并释放并发槽
+        await lease.release(est_tokens)
+        raise
+
+
+async def _build_proxy_response(
+    *,
+    request: Request,
+    auth: AuthContext,
+    client: httpx.AsyncClient,
+    session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    body: ChatCompletionRequest,
+    payload: dict[str, Any],
+    internal_request_id: str,
+    lease: Lease,
+    prompt_est: int,
+) -> ProxyResponse:
     try:
         async with session_factory() as session:
             selection = await select_channel(session, body.model)
@@ -87,25 +146,30 @@ async def create_chat_completion(
         base_url=channel.base_url,
         api_key=api_key,
         upstream_model=selection.upstream_model,
-        payload=body.to_payload(),
+        payload=payload,
     )
     del api_key
 
     ctx = ProxyContext(
         request_id=_request_id(request),
-        # 服务端生成：M4 账务 request_id 只能由它派生（强约束 1），绝不使用客户端 X-Request-ID
-        internal_request_id=str(uuid.uuid4()),
+        internal_request_id=internal_request_id,
         tenant_id=auth.tenant_id,
         api_key_id=auth.api_key_id,
         channel_id=channel.id,
         model=body.model,
         stream=body.stream,
     )
+
+    async def on_result(result: StreamResult) -> None:
+        await lease.release_for_result(result, prompt_est)
+
     return ProxyResponse(
         client=client,
         upstream=upstream,
         ctx=ctx,
         limits=ProxyLimits.from_settings(settings, channel_timeout_ms=channel.timeout_ms),
+        on_result=on_result,
+        companion=lease.renew_loop,
     )
 
 

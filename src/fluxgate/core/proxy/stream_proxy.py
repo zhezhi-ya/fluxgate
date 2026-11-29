@@ -444,6 +444,7 @@ class ProxyResponse(Response):
         ctx: ProxyContext,
         limits: ProxyLimits,
         on_result: Callable[[StreamResult], Awaitable[None]] | None = None,
+        companion: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         super().__init__(status_code=200)
         self._client = client
@@ -455,10 +456,46 @@ class ProxyResponse(Response):
         self._ctx = ctx
         self._limits = limits
         self._on_result = on_result
+        # 伴随任务工厂（M3 并发租约续租循环）：与代理响应同生命周期，在所有结束路径上取消
+        self._companion = companion
 
     # ------------------------------------------------------------------ ASGI 入口
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         state = _RunState(t0=time.monotonic())
+        companion = self._start_companion()
+        try:
+            await self._serve(scope, receive, send, state)
+        finally:
+            if companion is not None:
+                companion.cancel()
+            try:
+                await self._stop_companion(companion)
+            finally:
+                if not state.finalized:
+                    # 代理任务在进入 _run 前即被取消：仍须收尾以触发 on_result 释放租约/结算
+                    state.finish(Outcome.CLIENT_DISCONNECTED, CLIENT_CLOSED_STATUS)
+                    await self._finalize_shielded(state)
+
+    def _start_companion(self) -> "asyncio.Future[None] | None":
+        if self._companion is None:
+            return None
+        try:
+            return asyncio.ensure_future(self._companion())
+        except Exception:
+            logger.exception("Failed to start the proxy companion task")
+            return None
+
+    @staticmethod
+    async def _stop_companion(task: "asyncio.Future[None] | None") -> None:
+        if task is None:
+            return
+        task.cancel()
+        results = await asyncio.gather(task, return_exceptions=True)
+        for result in results:
+            if isinstance(result, Exception):
+                logger.error("Proxy companion task failed", exc_info=result)
+
+    async def _serve(self, scope: Scope, receive: Receive, send: Send, state: _RunState) -> None:
         work = asyncio.ensure_future(self._run(scope, receive, send, state))
         watcher = asyncio.ensure_future(_wait_for_disconnect(receive, state))
         try:

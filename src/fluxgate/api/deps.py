@@ -13,7 +13,7 @@
 """
 
 from collections.abc import AsyncGenerator
-from typing import Annotated
+from typing import Annotated, Any
 
 import httpx
 from fastapi import Depends, Path, Query, Request
@@ -23,8 +23,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from fluxgate.config import get_settings
 from fluxgate.core.auth.auth_cache import AuthCache
 from fluxgate.core.auth.key_authenticator import AuthContext, KeyAuthenticator, parse_bearer_token
+from fluxgate.core.ratelimit.limiter import Limiter
 from fluxgate.errors import ServiceUnavailableError
 from fluxgate.storage.mysql.session import get_sessionmaker
+from fluxgate.storage.redis.client import get_redis_client
+from fluxgate.storage.redis.lua_registry import RedisScriptClient
 
 
 async def get_db_session(request: Request) -> AsyncGenerator[AsyncSession, None]:
@@ -105,7 +108,26 @@ async def get_auth_context(
     return await authenticator.authenticate(raw_key)
 
 
+def get_limiter(request: Request) -> Limiter:
+    """返回进程级单例 ``Limiter``（``main.lifespan`` 创建并挂载于 ``app.state.limiter``）。
+
+    未启动 lifespan（如部分单测直接使用 ``ASGITransport``）时惰性创建一次并缓存到 ``app.state``；
+    若 ``app.state.redis`` 已挂载（含单测桩 ``RedisScriptClient``）则优先复用。
+    """
+    state = request.app.state
+    limiter: object = getattr(state, "limiter", None)
+    if not isinstance(limiter, Limiter):
+        redis_obj: Any = getattr(state, "redis", None)
+        if redis_obj is None:
+            redis_obj = get_redis_client()
+        redis_client: RedisScriptClient = redis_obj
+        limiter = Limiter(redis_client, get_settings())
+        state.limiter = limiter
+    return limiter
+
+
 SessionFactoryDep = Annotated[async_sessionmaker[AsyncSession], Depends(get_session_factory)]
+LimiterDep = Annotated[Limiter, Depends(get_limiter)]
 UpstreamClientDep = Annotated[httpx.AsyncClient, Depends(get_upstream_client)]
 AuthContextDep = Annotated[AuthContext, Depends(get_auth_context)]
 
@@ -121,6 +143,7 @@ __all__ = [
     "AuthContextDep",
     "CursorQuery",
     "DbSessionDep",
+    "LimiterDep",
     "PositiveBigIntPath",
     "RedisDep",
     "SessionFactoryDep",
@@ -128,6 +151,7 @@ __all__ = [
     "get_auth_context",
     "get_db_session",
     "get_key_authenticator",
+    "get_limiter",
     "get_redis",
     "get_session_factory",
     "get_upstream_client",
