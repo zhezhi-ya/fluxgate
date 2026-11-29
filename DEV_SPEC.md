@@ -470,6 +470,7 @@ fluxgate/                              # 工作区根目录 (H:\Project\后端)
 5. **Lua 执行器**：M3 开始前在 `storage/redis/` 提供统一的脚本执行器（进程级缓存 SHA1，`EVALSHA`，遇 `NoScriptError` 自动 `SCRIPT LOAD` 重试），禁止在热路径每次 `register_script`。
 6. **上游 SSRF**：M2 的 `httpx` 出站层须在 DNS 解析后再次校验目标 IP（防 DNS rebinding）；任何环境都封禁链路本地/元数据网段 `169.254.0.0/16`、`fe80::/10`。
 7. **标识符大小写**：`request_id`、模型名等标识符一律大小写敏感（二进制排序规则），与 Redis Key 语义一致。
+8. **M3↔M4 释放权移交与防双重回补（v1.5 新增，沉淀自 M3 评审）**：`quota_prefreeze.lua` 计算 `max_freeze` 时输出上限必须乘以候选数 `(body.n or 1)`（与 `Limiter` 预估对齐）；`quota_prefreeze.lua` 成功后必须同步调用 `lease.handoff_to_settlement()`（停止 `lease.release` 的 Redis 释放但保留流式续租），由 `quota_settle.lua` / `quota_reclaim.lua` 以 **`DEL quota:reservation:{req_id} == 1`** 作为全部副作用（退余额、删并发槽、回补 TPM、`XADD` Stream）的唯一前置门控；若 `lease.is_noop` 为真（限流走了 `fail_open` 未扣过 TPM），传给 `quota_settle.lua` 的 `tpm_refund` 必须强制置 `0`；回补 TPM 时优先按 `rl:tpm:{key_id}` Hash 的 `cap` 字段封顶。
 
 ---
 
