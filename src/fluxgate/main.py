@@ -31,6 +31,7 @@ from fluxgate.core.ratelimit.limiter import Limiter
 from fluxgate.logging import setup_logging
 from fluxgate.storage.mysql.session import close_mysql, init_mysql
 from fluxgate.storage.redis.client import close_redis, create_redis_client, init_redis
+from fluxgate.storage.redis.lua_registry import get_lua_registry
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,8 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
 
     mysql_engine, mysql_sessionmaker = init_mysql(settings)
     redis_client = init_redis(settings)
+    if hasattr(redis_client, "script_load"):
+        await get_lua_registry(redis_client).preload()
     upstream_client = create_upstream_client(settings)
     application.state.mysql_engine = mysql_engine
     application.state.mysql_sessionmaker = mysql_sessionmaker
@@ -52,10 +55,10 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     auth_cache = AuthCache(settings, redis_client)
     application.state.auth_cache = auth_cache
     application.state.key_authenticator = KeyAuthenticator(mysql_sessionmaker, auth_cache)
-    # 真实 Redis 下监听任务独占一个客户端/连接池（长期占用一条订阅连接，不挤占业务池）；
+    # 真实 Redis 下监听任务独占轻量连接池（单进程仅需 1 条订阅连接，max_connections=2）；
     # 单测注入桩对象时直接复用该桩，不在无网络单测中创建真实连接池。
     if isinstance(redis_client, Redis):
-        listener_redis: Any = create_redis_client(settings)
+        listener_redis: Any = create_redis_client(settings, max_connections=2)
         close_listener_redis = True
     else:
         listener_redis = redis_client

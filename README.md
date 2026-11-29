@@ -144,18 +144,18 @@ curl http://127.0.0.1:8001/mock/stats
 curl -X POST http://127.0.0.1:8001/mock/reset
 ```
 
-### 5. 数据面（M2：OpenAI 兼容代理）
+### 5. 数据面、多级缓存鉴权与多维原子限流（M2 / M3）
 
-M2 提供 OpenAI Chat Completions 兼容的数据面（契约见 `DEV_SPEC.md` 6.8）。**不含**限流、计费、缓存、熔断与重试（分别属 M3/M4/M5）。
+网关数据面提供兼容 OpenAI Chat Completions 协议的同步/SSE 流式代理、多级缓存鉴权与多维原子限流（契约见 `DEV_SPEC.md` 6.8、6.9）；预冻结流式计费、分布式熔断与首包前故障转移分别在 M4 / M5 提供。
 
 #### 接口与调用方式
 
 | 接口 | 说明 |
 | :--- | :--- |
-| `POST /v1/chat/completions` | 同步 JSON 与 SSE 流式（`stream=true`）透传；`model` 为**逻辑模型名**，网关按渠道映射替换为上游模型名 |
-| `GET /v1/models` | 返回存在启用渠道映射的逻辑模型（按名称升序，`owned_by="fluxgate"`） |
+| `POST /v1/chat/completions` | 同步 JSON 与 SSE 流式（`stream=true`）透传；`model` 为**逻辑模型名**，网关经多级缓存鉴权与多维原子限流后按渠道映射替换为上游模型名 |
+| `GET /v1/models` | 需鉴权但**不经过限流器**；返回存在启用渠道映射的逻辑模型（按名称升序，`owned_by="fluxgate"`） |
 
-- **鉴权**：`Authorization: Bearer fg-...`（由管理端 `POST /admin/tenants/{id}/api-keys` 签发）。缺失/格式错误/未知/已吊销 → `401 invalid_api_key`（消息完全相同，不泄露 Key 是否存在）；已过期 → `401 api_key_expired`；租户停用 → `403 tenant_suspended`。鉴权与渠道选择各用独立短会话，流式期间不占用 MySQL 连接。
+- **鉴权与错误语义**：`Authorization: Bearer fg-...`（由管理端 `POST /admin/tenants/{id}/api-keys` 签发）。缺失/格式错误/未知/已吊销 → `401 invalid_api_key`（消息完全相同，不泄露 Key 是否存在）；已过期 → `401 api_key_expired`；租户停用 → `403 tenant_suspended`。鉴权回源与渠道选择各用独立短会话，流式期间不占用 MySQL 连接。
 - **客户端 `base_url` 约定**：官方 SDK 使用 `base_url="http://<gateway>:8000/v1"`，例如：
 
   ```python
@@ -172,6 +172,37 @@ M2 提供 OpenAI Chat Completions 兼容的数据面（契约见 `DEV_SPEC.md` 6
 - **请求体**：仅白名单字段会转发（`messages`、`stream`、`stream_options`、`max_tokens`、`temperature`、`top_p`、`stop`、`n`、`presence_penalty`、`frequency_penalty`、`user`、`seed`、`tools`、`tool_choice`、`response_format`）；`stream=true` 时强制 `stream_options.include_usage=true`；校验失败返回 OpenAI 兼容 `422`（不回显请求内容）；超过 `MAX_CHAT_BODY_BYTES` 返回 `413`。
 - **响应**：流式响应头含 `Content-Type: text/event-stream`、`Cache-Control: no-cache`、`X-Accel-Buffering: no`、`X-Request-ID`；非流式同样带 `Cache-Control: no-cache` 与 `X-Request-ID`。SSE 事件按上游字节原样逐 chunk 转发（不重新序列化 JSON），非流式不改写上游返回的 `model`。网关只在**读到上游第一个 SSE 数据事件之后**才向客户端返回 `200`。
 - `[DONE]` 之后的字节**一律不转发并丢弃**，也不参与用量计量，保证无论上游字节如何被 TCP 切分，转发内容与计量结果都相同。
+
+#### 多级缓存鉴权（M3，`DEV_SPEC.md` 6.9.1）
+
+- **缓存“事实”而非“结论”**：`KeyFact`（`key_id`、`tenant_id`、`rpm_limit`、`tpm_limit`、`expires_at`、`is_active`）与 `TenantFact`（`status`、`concurrency_limit`）分离存储；`expires_at` 每次按当前 UTC 时间动态判定，缓存命中与直查 MySQL 的错误码、响应体完全一致。
+- **二级缓存与防穿透/防雪崩**：
+  - **L1**：进程内 `TTLCache`（默认 `AUTH_L1_TTL_SECONDS=5`、`AUTH_L1_MAX_ENTRIES=10000`），TTL 自写入 L1 起算。
+  - **L2**：Redis JSON（`auth:apikey:{key_hash}`、`auth:tenant:{tenant_id}`），TTL 为 `AUTH_L2_TTL_SECONDS(1800) + random(0, AUTH_L2_JITTER_SECONDS(300))` 防集体雪崩；不存在的 Key 写入哨兵 `__NULL__`（TTL `AUTH_NULL_TTL_SECONDS=60`）防缓存穿透。
+- **防击穿**：同进程并发未命中经 `Singleflight` 合并为单次回源（取消隔离）；跨实例经 Redis 短租约互斥锁 `auth:lock:*`（`SET NX PX` + `safe_unlock.lua` 比对 owner）协调，未抢到锁者每 ≤20ms 轮询 L2、至多等待约 1s 后退回直查 MySQL（绝不死等）。
+- **墓碑防回填竞态与一致性承诺**：
+  - 管理端写操作（`revoke`、`PATCH /admin/api-keys/{id}`、`PATCH /admin/tenants/{id}`）严格遵循“先提交 MySQL 归还连接，再失效 Redis”，由 `auth_invalidate.lua` 单次原子完成：`DEL` 缓存 Key + `SET` 墓碑（`auth:inval:*`，值为 Redis `TIME` 毫秒戳，TTL `AUTH_TOMBSTONE_TTL_SECONDS=60`）+ `PUBLISH channel:cache_invalidate`。
+  - 回源协程在**读 MySQL 之前**先取 Redis `TIME` 为 `t0`，回填经 `auth_cache_fill.lua` 校验：若墓碑存在且时间戳 `>= t0`，拒绝写回 L2 与 L1，彻底杜绝旧行污染缓存。
+  - 每实例单后台订阅任务监听失效广播，断线按指数退避（上限 5s）重连并在确认订阅后**清空整个 L1**。即使 Pub/Sub 消息全部丢失，吊销 Key、停用租户或修改限额最坏也在 **`AUTH_L1_TTL_SECONDS`（默认 5s）+ 小余量**内于所有实例生效。
+- **存储故障降级**：Redis 不可用（含网络黑洞）时，鉴权缓存经短退避与半开单协程探测门闩自动降级为“仅 L1 + 直查 MySQL”（限频告警，**绝不因此返回 5xx**）；MySQL 不可用且无缓存命中时返回 `503 service_unavailable`。
+
+#### 多维原子限流与分词估算（M3，`DEV_SPEC.md` 6.9.2）
+
+- **三维度全有或全无**：`POST /v1/chat/completions` 在选路与连接上游前，以服务端生成的内部 UUID4 调用 `rate_limit.lua`（经 `LuaScriptRegistry` `EVALSHA` 执行，lifespan 启动自动预热），单次原子校验并占用全部三个维度（任一维度拒绝则零扣减、零残留且绝不访问上游）：
+  1. **API Key 级 RPM**：ZSET 60s 滑动窗口（`rl:rpm:{key_id}`）。
+  2. **API Key 级 TPM**：Hash 令牌桶（`rl:tpm:{key_id}`，补充速率 `tpm_limit / 60` 每秒）。入口按 `est_tokens = prompt_est + max_out * n`（未传 `max_tokens` 取 `RATE_LIMIT_DEFAULT_MAX_TOKENS=1024`，`n` 默认 `1`）预扣；结束/异常/断连时经 `rate_limit_release.lua` 按 `max(0, est_tokens - actual_tokens)` 并以桶当前生效容量封顶回补（RPM 不回补）。
+  3. **租户级并发活跃流租约**：ZSET 租约（`conc:tenant:{tenant_id}`，TTL `CONCURRENCY_LEASE_TTL_SECONDS=120`）。流式响应期间由伴随任务每 `CONCURRENCY_LEASE_RENEW_INTERVAL_SECONDS=30` 经 `rate_limit_renew.lua`（`ZADD XX`，绝不复活已释放成员）续租；所有结束与双取消路径均在 `asyncio.shield` 保护下释放租约，进程被强杀后最多 `120s` 自动自愈。
+- **`GET /v1/models` 不限流**：RPM、TPM 或并发槽满时仍正常返回 `200`。
+- **网关限流拒绝与 Redis 降级响应**：
+
+| 触发条件 | 客户端收到 | `error.code` / `error.param` |
+| :--- | :--- | :--- |
+| Key RPM / Key TPM / 租户并发超限（`code 1..3`） | `429`（带整数秒 `Retry-After >= 1`） | `rate_limit_exceeded` / `requests` \| `tokens` \| `concurrency` |
+| 单请求预估 `est_tokens` 超过 Key `tpm_limit`（`code=4`） | `429`（**不带** `Retry-After`） | `request_too_large` / `tokens` |
+| 限流 Redis 不可用且 `RATE_LIMIT_FAIL_OPEN=true`（默认） | 正常放行（短退避 + 单协程探测 + 限频告警） | — |
+| 限流 Redis 不可用且 `RATE_LIMIT_FAIL_OPEN=false` | `503` | `service_unavailable` / `null` |
+
+- **Token 估算与独立线程池**：优先使用 `tiktoken`（`cl100k_base`，守护线程加载防离线卡死，超时优雅退化为 `ceil(len / 3)` 启发式且仅告警一次）；启发式模式下直接在事件循环内 $O(1)$ 计算零线程切换，`tiktoken` 模式下超过 `TOKENIZER_OFFLOAD_THRESHOLD_CHARS`（默认 `20000`）的长输入与工具定义序列化一并卸载至独立受限线程池（`fluxgate-tok`，与出站 DNS 线程池隔离）。
 
 #### 首包前错误映射
 

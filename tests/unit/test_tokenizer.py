@@ -350,3 +350,70 @@ async def test_concurrent_first_calls_share_one_load(monkeypatch: pytest.MonkeyP
     results = await asyncio.gather(*(estimate_text_tokens("a b c") for _ in range(30)))
     assert results == [3] * 30
     assert len(loads) == 1
+
+
+# ----------------------------------------- M3 收尾：独立分词线程池隔离与启发式零线程切换
+
+
+async def test_heuristic_mode_never_offloads_large_inputs_to_threads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_broken(monkeypatch)
+    pool_calls: list[int] = []
+
+    async def forbidden_pool(*_args: Any, **_kwargs: Any) -> int:
+        pool_calls.append(1)
+        raise AssertionError("heuristic mode must not offload to executor")
+
+    monkeypatch.setattr(tokenizer, "_run_in_tokenizer_pool", forbidden_pool)
+    big_text = "x" * 90_000
+    assert await estimate_text_tokens(big_text, offload_threshold_chars=50) == 30_000
+    assert (
+        await estimate_prompt_tokens(
+            [user(big_text)],
+            tools=[{"type": "function", "function": {"name": "f", "desc": "y" * 5_000}}],
+            offload_threshold_chars=50,
+        )
+        > 30_000
+    )
+    assert pool_calls == []
+
+
+async def test_tiktoken_offloads_both_serialization_and_encoding_to_dedicated_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    assert tokenizer._TOKENIZER_EXECUTOR._max_workers == min(8, os.cpu_count() or 4)
+
+    encode_thread_names: list[str] = []
+    dump_thread_names: list[str] = []
+
+    class NamedFakeEncoding:
+        def encode_ordinary(self, text: str) -> list[int]:
+            encode_thread_names.append(threading.current_thread().name)
+            return [0] * max(1, len(text) // 10)
+
+    class CustomToolPayload:
+        def __str__(self) -> str:
+            dump_thread_names.append(threading.current_thread().name)
+            return "tool_schema_field " * 50
+
+    import tiktoken
+
+    monkeypatch.setattr(tiktoken, "get_encoding", lambda _name: NamedFakeEncoding())
+
+    # 超阈值复杂请求：tools 与非字符串字段序列化 + 分词均运行在独立 fluxgate-tok-* 线程
+    huge_tools = [{"type": "function", "payload": CustomToolPayload(), "pad": "z" * 500}]
+    await estimate_prompt_tokens([user("hello")], tools=huge_tools, offload_threshold_chars=100)
+    assert dump_thread_names and all(n.startswith("fluxgate-tok") for n in dump_thread_names)
+    assert encode_thread_names and all(n.startswith("fluxgate-tok") for n in encode_thread_names)
+
+    # estimate_text_tokens 传入超阈值非字符串对象时同样在独立线程池内序列化并分词
+    dump_thread_names.clear()
+    encode_thread_names.clear()
+    await estimate_text_tokens(
+        {"big": "v" * 500, "custom": CustomToolPayload()}, offload_threshold_chars=100
+    )
+    assert dump_thread_names and all(n.startswith("fluxgate-tok") for n in dump_thread_names)
+    assert encode_thread_names and all(n.startswith("fluxgate-tok") for n in encode_thread_names)

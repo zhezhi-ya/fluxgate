@@ -18,8 +18,10 @@ import asyncio
 import json
 import logging
 import math
+import os
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -38,6 +40,11 @@ NON_TEXT_PART_TOKENS = 256
 FALLBACK_CHARS_PER_TOKEN = 3
 # 首次触发加载时异步等待上界（秒）：本地缓存命中通常 <200ms，离线黑洞网络超时后立即退化不阻塞请求
 _FIRST_LOAD_WAIT_S = 0.5
+# 独立受限分词线程池：与 asyncio 默认线程池（DNS getaddrinfo 等 I/O 辅助）严格隔离
+_TOKENIZER_EXECUTOR = ThreadPoolExecutor(
+    max_workers=min(8, os.cpu_count() or 4),
+    thread_name_prefix="fluxgate-tok",
+)
 
 
 def _settle_waiter(fut: "asyncio.Future[None]") -> None:
@@ -264,6 +271,104 @@ def _sum_tokens(encoding: Any, texts: Sequence[str]) -> int:
     return sum(_count_text(encoding, text) for text in texts)
 
 
+def _collect_and_sum(encoding: Any, messages: Sequence[Any], tools: Sequence[Any] | None) -> int:
+    texts, fixed = _collect(messages, tools)
+    return fixed + _sum_tokens(encoding, texts)
+
+
+def _dump_and_count(encoding: Any, value: Any) -> int:
+    normalized = _dump(value)
+    return _count_text(encoding, normalized) if normalized else 0
+
+
+def _value_exceeds_threshold(value: Any, limit: int) -> bool:
+    """在 O(limit) 上界内快速判断结构展开后的字符规模是否超过 limit（不在事件循环跑巨型序列化）。"""
+    running = 0
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if item is None:
+            running += 4
+        elif isinstance(item, str):
+            running += len(item) + 2
+        elif isinstance(item, bool | int | float):
+            running += 8
+        elif isinstance(item, Mapping):
+            running += 2
+            for k, v in item.items():
+                running += (len(k) if isinstance(k, str) else 8) + 2
+                if running > limit:
+                    return True
+                stack.append(v)
+        elif isinstance(item, Sequence) and not isinstance(item, bytes | bytearray):
+            running += 2 + len(item)
+            if running > limit:
+                return True
+            stack.extend(item)
+        else:
+            running += 16
+        if running > limit:
+            return True
+    return False
+
+
+def _prompt_exceeds_threshold(
+    messages: Sequence[Any], tools: Sequence[Any] | None, threshold: int
+) -> bool:
+    """快速探测消息与工具集合的待分词字符数是否超过 ``threshold``（超限即短路，零大对象序列化）。"""
+    running = 0
+    for message in messages:
+        items: Iterable[tuple[str, Any]]
+        if isinstance(message, Mapping):
+            items = message.items()
+        else:
+            extra = getattr(message, "model_extra", None)
+            content = getattr(message, "content", None)
+            synth: list[tuple[str, Any]] = []
+            if content is not None:
+                synth.append(("content", content))
+            if isinstance(extra, Mapping):
+                synth.extend(extra.items())
+            items = synth
+        for key, value in items:
+            if key == "role" or value is None:
+                continue
+            if key == "content":
+                if isinstance(value, str):
+                    running += len(value)
+                elif isinstance(value, Sequence) and not isinstance(value, bytes | bytearray):
+                    for part in value:
+                        if isinstance(part, str):
+                            running += len(part)
+                        elif isinstance(part, Mapping):
+                            text = part.get("text")
+                            if part.get("type") in (
+                                None,
+                                "text",
+                                "input_text",
+                                "output_text",
+                            ) and isinstance(text, str):
+                                running += len(text)
+                        if running > threshold:
+                            return True
+                elif _value_exceeds_threshold(value, threshold - running):
+                    return True
+            elif isinstance(value, str):
+                running += len(value)
+            elif _value_exceeds_threshold(value, threshold - running):
+                return True
+            if running > threshold:
+                return True
+    if tools and _value_exceeds_threshold(tools, threshold - running):
+        return True
+    return False
+
+
+async def _run_in_tokenizer_pool(func: Callable[..., int], *args: Any) -> int:
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_TOKENIZER_EXECUTOR, func, *args)
+
+
 def _threshold(offload_threshold_chars: int | None) -> int:
     if offload_threshold_chars is not None:
         return offload_threshold_chars
@@ -278,11 +383,16 @@ async def estimate_prompt_tokens(
 ) -> int:
     """估算输入 Prompt 的 Token 数（含 ``messages`` 与可选 ``tools``）；永不抛异常。"""
     try:
-        texts, fixed = _collect(messages, tools)
-        total_chars = sum(len(t) for t in texts)
         encoding = await _resolve_encoding()
-        if total_chars > _threshold(offload_threshold_chars):
-            return fixed + await asyncio.to_thread(_sum_tokens, encoding, texts)
+        if encoding is None:
+            texts, fixed = _collect(messages, tools)
+            return fixed + _sum_tokens(None, texts)
+        threshold = _threshold(offload_threshold_chars)
+        if _prompt_exceeds_threshold(messages, tools, threshold):
+            return await _run_in_tokenizer_pool(_collect_and_sum, encoding, messages, tools)
+        texts, fixed = _collect(messages, tools)
+        if sum(len(t) for t in texts) > threshold:
+            return fixed + await _run_in_tokenizer_pool(_sum_tokens, encoding, texts)
         return fixed + _sum_tokens(encoding, texts)
     except Exception:
         logger.warning("Prompt token estimation failed; using the length heuristic", exc_info=True)
@@ -296,17 +406,28 @@ async def estimate_text_tokens(text: Any, *, offload_threshold_chars: int | None
     """估算单段文本的 Token 数（供流式输出计量与回补计算复用）；永不抛异常。"""
     if not text:
         return 0
-    normalized = text if isinstance(text, str) else _dump(text)
-    if not normalized:
-        return 0
     try:
         encoding = await _resolve_encoding()
-        if len(normalized) > _threshold(offload_threshold_chars):
-            return await asyncio.to_thread(_count_text, encoding, normalized)
+        if encoding is None:
+            normalized = text if isinstance(text, str) else _dump(text)
+            return _heuristic_tokens(normalized) if normalized else 0
+        threshold = _threshold(offload_threshold_chars)
+        if isinstance(text, str):
+            if len(text) > threshold:
+                return await _run_in_tokenizer_pool(_count_text, encoding, text)
+            return _count_text(encoding, text)
+        if _value_exceeds_threshold(text, threshold):
+            return await _run_in_tokenizer_pool(_dump_and_count, encoding, text)
+        normalized = _dump(text)
+        if not normalized:
+            return 0
+        if len(normalized) > threshold:
+            return await _run_in_tokenizer_pool(_count_text, encoding, normalized)
         return _count_text(encoding, normalized)
     except Exception:
         logger.warning("Text token estimation failed; using the length heuristic", exc_info=True)
-        return _heuristic_tokens(normalized)
+        normalized = text if isinstance(text, str) else _dump(text)
+        return _heuristic_tokens(normalized) if normalized else 0
 
 
 __all__ = [

@@ -39,15 +39,20 @@ def _local_auth_cache(request: Request) -> AuthCache | None:
     return cache if isinstance(cache, AuthCache) else None
 
 
+def invalidate_local_api_key_l1(request: Request, *, key_hash: str) -> None:
+    """仅同步淘汰本进程 L1 中的指定 API Key 事实（用于幂等重复吊销跳过冗余 Redis 广播）。"""
+    local_cache = _local_auth_cache(request)
+    if local_cache is not None:
+        local_cache.invalidate_key_l1(key_hash)
+
+
 async def best_effort_invalidate_api_key(
     request: Request,
     *,
     api_key_id: int,
     key_hash: str,
 ) -> None:
-    local_cache = _local_auth_cache(request)
-    if local_cache is not None:
-        local_cache.invalidate_key_l1(key_hash)
+    invalidate_local_api_key_l1(request, key_hash=key_hash)
 
     try:
         redis_client = await resolve_redis_client(request)
@@ -103,5 +108,6 @@ async def best_effort_invalidate_tenant(request: Request, *, tenant_id: int) -> 
 __all__ = [
     "best_effort_invalidate_api_key",
     "best_effort_invalidate_tenant",
+    "invalidate_local_api_key_l1",
     "resolve_redis_client",
 ]

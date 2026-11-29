@@ -4,10 +4,12 @@ import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Header, Path, Query, Request, Response
-from redis.asyncio import Redis
 
 from fluxgate.api.admin.auth import AdminAPIRoute
-from fluxgate.api.admin.cache_invalidation import best_effort_invalidate_tenant
+from fluxgate.api.admin.cache_invalidation import (
+    best_effort_invalidate_tenant,
+    resolve_redis_client,
+)
 from fluxgate.api.admin.schemas.tenants import (
     IDEMPOTENCY_KEY_PATTERN,
     MAX_IDEMPOTENCY_KEY_LEN,
@@ -48,12 +50,6 @@ _ERROR_RESPONSES: dict[int | str, dict[str, object]] = {
     404: {"model": ErrorResponse, "description": "租户不存在"},
     409: {"model": ErrorResponse, "description": "版本冲突 / 幂等冲突"},
 }
-
-
-def _optional_redis(request: Request) -> Redis | None:
-    """取 app.state.redis；未初始化时返回 None（充值不得因 Redis 缺失而失败）。"""
-    client: object = getattr(request.app.state, "redis", None)
-    return client if isinstance(client, Redis) else None
 
 
 @router.post(
@@ -177,7 +173,8 @@ async def recharge_tenant(
         response.headers["Idempotent-Replayed"] = "true"
     else:
         # MySQL 事务已提交；Redis 同步为尽力而为（异常仅告警，由 M4 对账补偿）
-        await sync_recharge_to_redis(_optional_redis(request), tenant_id, result.amount_micros)
+        redis_client = await resolve_redis_client(request)
+        await sync_recharge_to_redis(redis_client, tenant_id, result.amount_micros)
 
     return RechargeOut(
         ledger_id=result.ledger_id,

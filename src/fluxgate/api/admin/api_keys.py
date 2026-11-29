@@ -22,7 +22,10 @@ from typing import Annotated
 from fastapi import APIRouter, Query, Request, status
 
 from fluxgate.api.admin.auth import AdminAPIRoute
-from fluxgate.api.admin.cache_invalidation import best_effort_invalidate_api_key
+from fluxgate.api.admin.cache_invalidation import (
+    best_effort_invalidate_api_key,
+    invalidate_local_api_key_l1,
+)
 from fluxgate.api.admin.schemas.api_keys import (
     ApiKeyCreatedResponse,
     ApiKeyCreateRequest,
@@ -164,15 +167,20 @@ async def revoke_api_key(
     if api_key is None:
         raise NotFoundError(f"API key {key_id} does not exist")
 
+    was_active = api_key.is_active
     await repo.revoke(api_key)
     # commit 后连接已归还连接池且不再 refresh：下面的 Redis 网络 I/O 不占用任何 MySQL 连接
     await session.commit()
 
-    await best_effort_invalidate_api_key(
-        request,
-        api_key_id=api_key.id,
-        key_hash=api_key.key_hash,
-    )
+    if was_active:
+        await best_effort_invalidate_api_key(
+            request,
+            api_key_id=api_key.id,
+            key_hash=api_key.key_hash,
+        )
+    else:
+        # 已停用 Key 重复吊销：仅同步淘汰本进程 L1，跳过冗余的 Redis 墓碑广播以保留 L2 负向缓存
+        invalidate_local_api_key_l1(request, key_hash=api_key.key_hash)
     return ApiKeyResponse.from_orm_model(api_key)
 
 
