@@ -27,15 +27,6 @@ from fluxgate.core.ratelimit.limiter import Lease, Limiter
 pytestmark = pytest.mark.integration
 
 
-class StoredBalanceAboveCapacity(AssertionError):
-    """Redis 桶已按新容量填满，又被旧请求的正常退款抬高。"""
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=StoredBalanceAboveCapacity,
-    reason="BUG-M3-1: 旧租约回补时使用准入时的容量，可能使已满的桶超过新容量",
-)
 async def test_full_tpm_bucket_stays_full_after_capacity_change(gateway: Gateway) -> None:
     old = AuthContext(tenant_id=1, api_key_id=1, rpm_limit=10, tpm_limit=600, concurrency_limit=2)
     current = replace(old, tpm_limit=100)
@@ -50,8 +41,6 @@ async def test_full_tpm_bucket_stays_full_after_capacity_change(gateway: Gateway
         await earlier.release(refund_tokens=100)
     assert await redis.zcard("conc:tenant:1") == 0
     balance = float(await redis.hget("rl:tpm:1", "tokens"))
-    if balance > current.tpm_limit:
-        raise StoredBalanceAboveCapacity(f"{balance=} > {current.tpm_limit=}")
     assert balance == current.tpm_limit
 
 

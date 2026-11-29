@@ -19,6 +19,7 @@ from typing import Any
 
 import pytest
 from redis.asyncio import Redis
+from redis.exceptions import ResponseError
 
 from fluxgate.config import Settings
 from fluxgate.storage.redis import close_redis, create_redis_client, get_lua_registry
@@ -388,3 +389,66 @@ async def test_wrong_client_clock_does_not_affect_results(
     conc_entries: list[Any] = await redis_client.zrange("conc:tenant:1", 0, -1, withscores=True)
     lease_scores = [float(s) for _, s in conc_entries]
     assert all(real_now < s < real_now + 35_000 for s in lease_scores)
+
+
+# ----------------------------------------------------------------- 容量变更封顶与 ARGV 防御校验
+
+
+async def test_rate_limit_release_prefers_bucket_cap_and_falls_back_when_cap_absent(
+    redis_client: Redis,
+) -> None:
+    # 1. 旧容量 600 预扣 100，桶记录 cap=600 与整数 ts
+    assert (await acquire(redis_client, request_id="old", tpm=600, est=100))[0] == PASS
+    ts_str = await redis_client.hget("rl:tpm:1", "ts")
+    cap_str = await redis_client.hget("rl:tpm:1", "cap")
+    assert ts_str is not None and ts_str.isdigit()
+    assert cap_str == "600"
+
+    # 2. 动态降额至 100 后新请求进入并全额回补，桶容量更新为 cap=100、tokens=100
+    assert (await acquire(redis_client, request_id="new", tpm=100, est=10))[0] == PASS
+    assert await redis_client.hget("rl:tpm:1", "cap") == "100"
+    assert await release(redis_client, "new", refund=10, capacity=100) == 1
+    assert await tokens_of(redis_client) == 100.0
+
+    # 3. 旧请求释放时即使传入旧快照 capacity=600，仍以桶内 cap=100 封顶
+    assert await release(redis_client, "old", refund=100, capacity=600) == 1
+    assert await tokens_of(redis_client) == 100.0
+
+    # 4. 兼容无 cap 字段的历史桶：回退使用 ARGV[3] capacity
+    await redis_client.hdel("rl:tpm:1", "cap")
+    await redis_client.hset("rl:tpm:1", "tokens", "50.000000")
+    await release(redis_client, "legacy", refund=80, capacity=120)
+    assert await tokens_of(redis_client) == 120.0
+
+
+async def test_rate_limit_and_renew_lua_reject_invalid_argv(redis_client: Redis) -> None:
+    reg = get_lua_registry(redis_client)
+    keys = list(_keys(99, 99))
+    bad_rate_limit_args: list[list[Any]] = [
+        ["", 10, 100, 1, 5, 60_000, 60_000],  # 空 request_id
+        ["r", "nan", 100, 1, 5, 60_000, 60_000],  # 非数值 rpm_limit
+        ["r", -1, 100, 1, 5, 60_000, 60_000],  # 负 rpm_limit
+        ["r", 10, -1, 1, 5, 60_000, 60_000],  # 负 tpm_limit
+        ["r", 10, 100, 0, 5, 60_000, 60_000],  # 非正 est_tokens（tpm_limit > 0）
+        ["r", 10, 100, -5, 5, 60_000, 60_000],  # 负 est_tokens
+        ["r", 10, 100, 1, -1, 60_000, 60_000],  # 负 concurrency_limit
+        ["r", 10, 100, 1, 5, 0, 60_000],  # 非正 lease_ttl_ms
+        ["r", 10, 100, 1, 5, 60_000, 0],  # 非正 window_ms
+        ["r", 10, 100, 1, 5, 60_000],  # 缺失 window_ms
+    ]
+    for args in bad_rate_limit_args:
+        with pytest.raises(ResponseError, match="invalid "):
+            await reg.run("rate_limit", keys=keys, args=args)
+    assert await redis_client.exists(*keys) == 0
+
+    bad_renew_args: list[list[Any]] = [
+        ["", 60_000],
+        ["r", 0],
+        ["r", -100],
+        ["r", "nan"],
+        ["r", "bad"],
+        ["r"],
+    ]
+    for args in bad_renew_args:
+        with pytest.raises(ResponseError, match="invalid "):
+            await reg.run("rate_limit_renew", keys=["conc:tenant:99"], args=args)

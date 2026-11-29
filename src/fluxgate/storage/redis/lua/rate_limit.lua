@@ -1,7 +1,7 @@
 -- 多维原子限流（DEV_SPEC 6.9.2）：RPM 滑动窗口 + TPM 令牌桶 + 租户并发租约，全有或全无。
 --
 -- KEYS[1] = rl:rpm:{key_id}         ZSET   score=Redis 毫秒时间戳, member=request_id
--- KEYS[2] = rl:tpm:{key_id}         HASH   tokens(浮点), ts(毫秒)
+-- KEYS[2] = rl:tpm:{key_id}         HASH   tokens(浮点), ts(毫秒), cap(当前生效容量)
 -- KEYS[3] = conc:tenant:{tenant_id} ZSET   score=租约过期毫秒时间戳, member=request_id
 -- ARGV    = request_id, rpm_limit, tpm_limit, est_tokens, concurrency_limit, lease_ttl_ms, window_ms
 --
@@ -19,12 +19,33 @@
 --   3. 时间戳一律取自 Lua 内 redis.call('TIME')（毫秒），不依赖客户端时钟。
 
 local request_id = ARGV[1]
+if request_id == nil or request_id == '' then
+    return redis.error_reply('ERR invalid request_id')
+end
 local rpm_limit = tonumber(ARGV[2])
+if rpm_limit == nil or not (rpm_limit >= 0) or rpm_limit == math.huge then
+    return redis.error_reply('ERR invalid rpm_limit')
+end
 local tpm_limit = tonumber(ARGV[3])
+if tpm_limit == nil or not (tpm_limit >= 0) or tpm_limit == math.huge then
+    return redis.error_reply('ERR invalid tpm_limit')
+end
 local est_tokens = tonumber(ARGV[4])
+if est_tokens == nil or not (est_tokens >= 0) or est_tokens == math.huge then
+    return redis.error_reply('ERR invalid est_tokens')
+end
 local concurrency_limit = tonumber(ARGV[5])
+if concurrency_limit == nil or not (concurrency_limit >= 0) or concurrency_limit == math.huge then
+    return redis.error_reply('ERR invalid concurrency_limit')
+end
 local lease_ttl_ms = tonumber(ARGV[6])
+if lease_ttl_ms == nil or not (lease_ttl_ms > 0) or lease_ttl_ms == math.huge then
+    return redis.error_reply('ERR invalid lease_ttl_ms')
+end
 local window_ms = tonumber(ARGV[7])
+if window_ms == nil or not (window_ms > 0) or window_ms == math.huge then
+    return redis.error_reply('ERR invalid window_ms')
+end
 
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
@@ -38,6 +59,9 @@ local E_TOO_LARGE = 4
 -- ---------------------------------------------------------------- 4. 单请求超过桶容量
 if tpm_limit <= 0 or est_tokens > tpm_limit then
     return { E_TOO_LARGE, 0 }
+end
+if est_tokens <= 0 then
+    return redis.error_reply('ERR invalid est_tokens')
 end
 
 -- ---------------------------------------------------------------- 1. RPM 滑动窗口判定
@@ -93,7 +117,16 @@ if redis.call('PTTL', KEYS[1]) < rpm_ttl then
 end
 
 local tpm_ttl = 3600000
-redis.call('HSET', KEYS[2], 'tokens', string.format('%.6f', tokens - est_tokens), 'ts', now)
+redis.call(
+    'HSET',
+    KEYS[2],
+    'tokens',
+    string.format('%.6f', tokens - est_tokens),
+    'ts',
+    string.format('%.0f', now),
+    'cap',
+    capacity
+)
 if redis.call('PTTL', KEYS[2]) < tpm_ttl then
     redis.call('PEXPIRE', KEYS[2], tpm_ttl)
 end
