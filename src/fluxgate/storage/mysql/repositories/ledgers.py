@@ -38,6 +38,11 @@ from fluxgate.errors import (
     ValidationFailedError,
 )
 from fluxgate.storage.mysql.models import LedgerChangeType, QuotaLedger, utcnow
+from fluxgate.storage.mysql.repositories.base import (
+    DEFAULT_PAGE_LIMIT,
+    BaseRepository,
+    CursorPage,
+)
 from fluxgate.storage.mysql.repositories.tenants import TenantRepository
 
 logger = logging.getLogger(__name__)
@@ -92,12 +97,28 @@ def _to_result(ledger: QuotaLedger, *, replayed: bool) -> RechargeResult:
     )
 
 
-class LedgerRepository:
-    """``quota_ledgers`` 仓储（只追加）。"""
+class LedgerRepository(BaseRepository[QuotaLedger]):
+    """``quota_ledgers`` 仓储（只追加，支持充值幂等写入与游标分页查询）。"""
 
     def __init__(self, session: AsyncSession) -> None:
-        self.session = session
+        super().__init__(session, QuotaLedger)
         self.tenants = TenantRepository(session)
+
+    async def list_page(
+        self,
+        *,
+        limit: int = DEFAULT_PAGE_LIMIT,
+        cursor: int | None = None,
+        tenant_id: int | None = None,
+        change_type: LedgerChangeType | None = None,
+    ) -> CursorPage[QuotaLedger]:
+        """按 ``id`` 降序游标分页查询流水（``WHERE id < cursor ORDER BY id DESC LIMIT n+1``）。"""
+        stmt = select(QuotaLedger)
+        if tenant_id is not None:
+            stmt = stmt.where(QuotaLedger.tenant_id == tenant_id)
+        if change_type is not None:
+            stmt = stmt.where(QuotaLedger.change_type == change_type.value)
+        return await self.list_by_cursor(limit=limit, cursor=cursor, stmt=stmt)
 
     async def get_by_request_id(self, request_id: str) -> QuotaLedger | None:
         """按幂等 request_id 读取流水（绕过 identity map）。"""

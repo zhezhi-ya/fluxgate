@@ -932,11 +932,11 @@ async def test_revoke_already_inactive_key_skips_redis_broadcast_and_recharge_us
     assert f"auth:apikey:{kh}" in stub.kv  # 保留 L2 中拦截废 Key 的负向事实缓存
 
     # 验证 recharge_tenant 通过 resolve_redis_client 兼容 dependency_overrides[get_redis] 协议桩
-    incr_calls: list[tuple[str, Any]] = []
+    incr_calls: list[tuple[tuple[Any, ...], tuple[Any, ...]]] = []
 
     class _RechargeStub:
-        async def evalsha(self, _sha: str, _numkeys: int, *keys_and_args: Any) -> int:
-            incr_calls.append((str(keys_and_args[0]), keys_and_args[1]))
+        async def evalsha(self, _sha: str, numkeys: int, *keys_and_args: Any) -> int:
+            incr_calls.append((keys_and_args[:numkeys], keys_and_args[numkeys:]))
             return 1500
 
         async def script_load(self, _script: str) -> str:
@@ -970,6 +970,11 @@ async def test_revoke_already_inactive_key_skips_redis_broadcast_and_recharge_us
             Response(),
         )
         assert out.balance_after_micros == 1500
-        assert incr_calls == [("quota:balance:2", 500)]
+        assert incr_calls == [
+            (
+                ("quota:balance:2", "quota:recharge_watermark:2", "quota:recharge_applied:1"),
+                (500, 1, 600),
+            )
+        ]
     finally:
         LedgerRepository.recharge = orig_recharge  # type: ignore[method-assign]

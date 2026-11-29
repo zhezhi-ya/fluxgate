@@ -9,9 +9,10 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Path, Query
+from fastapi import APIRouter, Path, Query, Request
 
 from fluxgate.api.admin.auth import AdminAPIRoute
+from fluxgate.api.admin.cache_invalidation import best_effort_invalidate_pricing
 from fluxgate.api.admin.schemas.pricing import (
     PricingListResponse,
     PricingResponse,
@@ -34,6 +35,7 @@ async def upsert_pricing(
     model_name: Annotated[str, Path(min_length=1)],
     payload: PricingUpsertRequest,
     session: DbSessionDep,
+    request: Request,
 ) -> PricingResponse:
     """创建或更新指定模型的计费单价（每百万 Token 微元数）与默认最大输出 Token 数。"""
     clean_model_name = validate_pricing_model_name(model_name)
@@ -45,6 +47,7 @@ async def upsert_pricing(
         default_max_tokens=payload.default_max_tokens,
     )
     await session.commit()
+    await best_effort_invalidate_pricing(request, model_name=clean_model_name)
     return PricingResponse.from_orm_model(pricing)
 
 

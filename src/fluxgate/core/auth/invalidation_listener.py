@@ -1,9 +1,10 @@
-"""鉴权缓存 Pub/Sub 失效监听（DEV_SPEC 6.9.1）：每进程一个订阅任务。
+"""鉴权与定价缓存 Pub/Sub 失效监听（DEV_SPEC 6.9.1、6.10.1）：每进程一个订阅任务。
 
 频道 ``channel:cache_invalidate``。
 
 载荷：``{"type":"api_key","key_hash":"<64 hex>"}`` -> 删 L1 对应 Key 事实；
 ``{"type":"tenant","tenant_id":N}`` -> 删 L1 对应租户事实；
+``{"type":"pricing","model_name":"..."}`` -> 删 L1 对应模型定价事实；
 其他/畸形载荷安全忽略并告警（**日志不含载荷内容**）。
 
 可靠性（Pub/Sub 是 at-most-once，仅作加速，一致性由 L1 TTL 兜底）：
@@ -20,12 +21,16 @@ import logging
 import re
 import time
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
 
 from fluxgate.core.auth.auth_cache import CACHE_INVALIDATE_CHANNEL, AuthCache
+from fluxgate.core.model_names import is_valid_model_name
+
+if TYPE_CHECKING:
+    from fluxgate.core.billing.pricing import PricingCache
 
 logger = logging.getLogger(__name__)
 
@@ -38,9 +43,10 @@ _KEY_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 
 @dataclass(slots=True, frozen=True)
 class Invalidation:
-    kind: Literal["api_key", "tenant"]
+    kind: Literal["api_key", "tenant", "pricing"]
     key_hash: str | None = None
     tenant_id: int | None = None
+    model_name: str | None = None
 
 
 def parse_invalidation_message(data: object) -> Invalidation | None:
@@ -69,6 +75,11 @@ def parse_invalidation_message(data: object) -> Invalidation | None:
         if isinstance(tenant_id, int) and not isinstance(tenant_id, bool) and tenant_id >= 1:
             return Invalidation(kind="tenant", tenant_id=tenant_id)
         return None
+    if kind == "pricing":
+        model_name = payload.get("model_name")
+        if isinstance(model_name, str) and is_valid_model_name(model_name):
+            return Invalidation(kind="pricing", model_name=model_name)
+        return None
     return None
 
 
@@ -80,6 +91,7 @@ class InvalidationListener:
         redis: Any,
         cache: AuthCache,
         *,
+        pricing_cache: "PricingCache | None" = None,
         channel: str = CACHE_INVALIDATE_CHANNEL,
         initial_backoff: float = INITIAL_BACKOFF_SECONDS,
         max_backoff: float = MAX_BACKOFF_SECONDS,
@@ -90,6 +102,7 @@ class InvalidationListener:
         self._redis = redis
         self._close_client_on_stop = close_client_on_stop
         self._cache = cache
+        self._pricing_cache = pricing_cache
         self._channel = channel
         self._initial_backoff = initial_backoff
         self._max_backoff = max_backoff
@@ -138,8 +151,11 @@ class InvalidationListener:
             return False
         if parsed.kind == "api_key" and parsed.key_hash is not None:
             self._cache.invalidate_key_l1(parsed.key_hash)
-        elif parsed.tenant_id is not None:
+        elif parsed.kind == "tenant" and parsed.tenant_id is not None:
             self._cache.invalidate_tenant_l1(parsed.tenant_id)
+        elif parsed.kind == "pricing" and parsed.model_name is not None:
+            if self._pricing_cache is not None:
+                self._pricing_cache.invalidate_model_l1(parsed.model_name)
         self.messages_applied += 1
         return True
 
@@ -155,6 +171,8 @@ class InvalidationListener:
                 await self._wait_subscribed(pubsub)
                 # 订阅已被服务端确认：此后的失效消息都会收到；清空 L1 覆盖断线期间可能丢失的消息
                 self._cache.clear_l1()
+                if self._pricing_cache is not None:
+                    self._pricing_cache.clear_l1()
                 self.connect_count += 1
                 self.connected.set()
                 started = time.monotonic()

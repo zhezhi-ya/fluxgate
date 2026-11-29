@@ -24,6 +24,8 @@ from fluxgate.config import get_settings
 from fluxgate.core.auth.auth_cache import AuthCache
 from fluxgate.core.auth.invalidation_listener import InvalidationListener
 from fluxgate.core.auth.key_authenticator import KeyAuthenticator
+from fluxgate.core.billing.pricing import PricingCache
+from fluxgate.core.billing.quota_manager import QuotaManager
 from fluxgate.core.billing.tokenizer import warm_up_tokenizer
 from fluxgate.core.proxy.safe_network import create_upstream_client
 from fluxgate.core.proxy.stream_proxy import DEFAULT_DRAIN_TIMEOUT_S, drain_background_tasks
@@ -51,9 +53,11 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     application.state.mysql_sessionmaker = mysql_sessionmaker
     application.state.redis = redis_client
     application.state.upstream_client = upstream_client
-    # 进程级单例：L1 缓存/Singleflight 在 AuthCache 里，不能每请求新建
+    # 进程级单例：L1 缓存/Singleflight 在 AuthCache 与 PricingCache 里，不能每请求新建
     auth_cache = AuthCache(settings, redis_client)
+    pricing_cache = PricingCache(settings)
     application.state.auth_cache = auth_cache
+    application.state.pricing_cache = pricing_cache
     application.state.key_authenticator = KeyAuthenticator(mysql_sessionmaker, auth_cache)
     # 真实 Redis 下监听任务独占轻量连接池（单进程仅需 1 条订阅连接，max_connections=2）；
     # 单测注入桩对象时直接复用该桩，不在无网络单测中创建真实连接池。
@@ -64,14 +68,19 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         listener_redis = redis_client
         close_listener_redis = False
     invalidation_listener = InvalidationListener(
-        listener_redis, auth_cache, close_client_on_stop=close_listener_redis
+        listener_redis,
+        auth_cache,
+        pricing_cache=pricing_cache,
+        close_client_on_stop=close_listener_redis,
     )
     application.state.invalidation_listener = invalidation_listener
     if hasattr(listener_redis, "pubsub"):
         invalidation_listener.start()
-    # 进程级单例：M3 多维原子限流器 + 分词器后台预热
+    # 进程级单例：M3 多维原子限流器 + M4 额度预冻结/结算管理器 + 分词器后台预热
     limiter = Limiter(redis_client, settings)
+    quota_manager = QuotaManager(redis_client, mysql_sessionmaker, settings)
     application.state.limiter = limiter
+    application.state.quota_manager = quota_manager
     tokenizer_warmup = asyncio.create_task(warm_up_tokenizer(timeout=None))
 
     try:
@@ -80,10 +89,12 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         tokenizer_warmup.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await tokenizer_warmup
-        # 先取消 Pub/Sub 监听任务并清理在途回源，随后排空流式收尾与限流释放任务，最后关闭底层连接池
+        # 先取消 Pub/Sub 监听任务并清理在途回源，随后排空流式收尾、计费结算与限流释放任务，最后关池
         await invalidation_listener.stop()
         await auth_cache.aclose()
+        await pricing_cache.aclose()
         await drain_background_tasks(DEFAULT_DRAIN_TIMEOUT_S)
+        await quota_manager.aclose()
         await limiter.aclose()
         await upstream_client.aclose()
         await close_redis(redis_client)
