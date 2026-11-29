@@ -271,6 +271,49 @@ data: {"error":{"message":"The upstream stream was interrupted.","type":"upstrea
 
 以上变量均已写入 `.env.example` 与 `docker-compose.yml` 的 `gateway` 环境（有测试保证三处同步）。
 
+### 6. 异步账务消费与对账回收 Worker（M4）
+
+独立后台进程 `python -m fluxgate.workers` 并发运行异步账务消费者（`BillingConsumer`）与对账回收器（`Reconciler`），与数据面预冻结/结算协同保障 `DEV_SPEC.md` 第 1.3 节核心资金不变式：
+
+`MySQL.balance − Σ(Stream 中未落库的消费) = Redis.balance + Σ(在途 reservation 的冻结额)`
+
+#### 启动方式
+
+```powershell
+# 本地启动（需先启动 MySQL 8.0 与 Redis 7 并完成 alembic upgrade head）
+python -m fluxgate.workers
+
+# 或通过 Docker Compose 启动（app profile，带就绪文件健康检查与优雅停机）
+docker compose --profile app up -d --wait workers
+```
+
+进程捕获 `SIGINT` / `SIGTERM`（Windows 额外兼容 `SIGBREAK`）后触发优雅停机：等待当前在途单批账务事务与对账轮次完成后，再有序释放 Redis 与 MySQL 连接池。
+
+#### 核心机制（`DEV_SPEC.md` 6.10.3 ~ 6.10.4）
+
+- **异步账务落库与防死锁幂等（`workers/billing_consumer.py` + `repositories/billing_sink.py`）**：
+  - 消费者组固定为 `fluxgate_billing`（`XGROUP CREATE stream:billing_ledger fluxgate_billing 0 MKSTREAM` 幂等初始化）。启动时立即扫空超期 Pending 消息，运行期每隔 `BILLING_AUTOCLAIM_INTERVAL_SECONDS` 执行 `XAUTOCLAIM`（空闲阈值 `BILLING_CLAIM_IDLE_MS`）接管崩溃消费者遗留消息。
+  - 严格对齐 M1 充值的 InnoDB 加锁顺序：只读快速路径核查 `quota_ledgers.uk_request_id` → `UPDATE tenants SET balance_micros = balance_micros - :amount WHERE id = :tid`（排他行锁）→ 同事务读取扣减后余额 → `INSERT quota_ledgers(change_type='CONSUME', ...)`；若并发竞态撞击 `uk_request_id`（MySQL `1062`），立即完整 `ROLLBACK` 撤销刚才的 `UPDATE` 并 `XACK`，杜绝死锁与重复扣款。
+  - **死信隔离与精确裁剪**：字段畸形、租户不存在等毒丸消息立即转入 `stream:billing_dlq` 并 `XACK`；瞬时数据库故障结合 `XPENDING` 投递计数与本地重试计数，达到 `BILLING_MAX_DELIVERIES` 后路由至 `stream:billing_dlq`（携带原始字段与 `original_stream_id`、`deliveries`、`error_reason`、`failed_at_ms`，输出 `event=billing_dlq_routed`）。定期通过 `XINFO GROUPS` 与 `XPENDING` 计算安全裁剪边界执行精确 `XTRIM stream:billing_ledger MINID = <min_safe_id>`（严禁 `MAXLEN ~`），确保未消费与未 ACK 消息零丢失。
+- **僵尸预占回收与无锁乐观 CAS 对账（`workers/reconciler.py` + `quota_reclaim.lua` + `quota_repair_balance.lua`）**：
+  - 依托分布式互斥锁 `quota:lock:reconciler`（长批次自动续租）保证全局单实例执行。
+  - **阶段 1（僵尸预占回收，D5 全额退款）**：扫描 `quota:inflight_zset` 超期项，由 `quota_reclaim.lua` 二次校验未续租且 `reservation` 仍存在后，原子删除凭证、清理并发槽、全额退回 `max_freeze` 并按桶 `cap` 封顶回补 TPM，输出 `event=reconciler_reclaim`。
+  - **阶段 2（1.3 不变式核验与 CAS 修复）**：先采集租户 Redis 状态指纹与 Stream 消息，再在单次 MySQL `REPEATABLE READ` 只读事务中读取 `(balance_micros, max_recharge_id)` 及已落库 `request_id` 集合，计算期望可用余额 `expected = max(0, mysql_balance - unpersisted_stream_sum - inflight_sum)`。若存在偏差或余额 Key 缺失，调用 `quota_repair_balance.lua` 仅在 Redis 当前指纹未发生变化时原子覆盖 `quota:balance:{tid}` 并推进 `quota:recharge_watermark:{tid}`（并发穿插时放弃覆盖并最多重试 3 次），输出 `event=reconciler_drift_repaired`。
+
+#### 异步账务与对账配置（M4）
+
+| 环境变量 | 默认 | 说明 |
+| :--- | :--- | :--- |
+| `QUOTA_RESERVATION_TTL_SECONDS` | `600` | 额度预冻结凭证在 `quota:inflight_zset` 中的超期回收阈值（秒） |
+| `BILLING_STREAM_BATCH_SIZE` | `50` | 账务消费者单次 `XREADGROUP` / `XAUTOCLAIM` 最大批量大小（`1..1000`） |
+| `BILLING_BLOCK_MS` | `2000` | 账务消费者 `XREADGROUP` 阻塞等待新消息毫秒数（`50..60000`） |
+| `BILLING_CLAIM_IDLE_MS` | `60000` | Pending 消息允许被 `XAUTOCLAIM` 接管的最小空闲毫秒数（`100..3600000`） |
+| `BILLING_AUTOCLAIM_INTERVAL_SECONDS` | `30` | 账务消费者运行期定期执行 `XAUTOCLAIM` 的间隔（秒） |
+| `BILLING_MAX_DELIVERIES` | `5` | 账务消息最大投递/重试次数（`1..100`），达到后路由至 `stream:billing_dlq` |
+| `RECONCILER_INTERVAL_SECONDS` | `60` | 对账与僵尸预占回收器定时执行间隔（秒） |
+
+以上变量均已同步写入 `.env.example` 与 `docker-compose.yml` 的 `gateway` / `workers` 环境。
+
 ---
 
 ## 代码检查与测试

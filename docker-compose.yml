@@ -97,6 +97,12 @@ services:
       RATE_LIMIT_FAIL_OPEN: ${RATE_LIMIT_FAIL_OPEN:-true}
       TOKENIZER_OFFLOAD_THRESHOLD_CHARS: ${TOKENIZER_OFFLOAD_THRESHOLD_CHARS:-20000}
       QUOTA_RESERVATION_TTL_SECONDS: ${QUOTA_RESERVATION_TTL_SECONDS:-600}
+      BILLING_STREAM_BATCH_SIZE: ${BILLING_STREAM_BATCH_SIZE:-50}
+      BILLING_BLOCK_MS: ${BILLING_BLOCK_MS:-2000}
+      BILLING_CLAIM_IDLE_MS: ${BILLING_CLAIM_IDLE_MS:-60000}
+      BILLING_AUTOCLAIM_INTERVAL_SECONDS: ${BILLING_AUTOCLAIM_INTERVAL_SECONDS:-30}
+      BILLING_MAX_DELIVERIES: ${BILLING_MAX_DELIVERIES:-5}
+      RECONCILER_INTERVAL_SECONDS: ${RECONCILER_INTERVAL_SECONDS:-60}
     ports:
       - "${GATEWAY_HOST_PORT:-18000}:8000"
     depends_on:
@@ -111,7 +117,7 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
-    # TODO(M4): 实现 src/fluxgate/workers/__main__.py 后启用
+    stop_grace_period: 30s
     command: ["python", "-m", "fluxgate.workers"]
     environment:
       APP_ENV: ${APP_ENV:-dev}
@@ -141,6 +147,24 @@ services:
       RATE_LIMIT_FAIL_OPEN: ${RATE_LIMIT_FAIL_OPEN:-true}
       TOKENIZER_OFFLOAD_THRESHOLD_CHARS: ${TOKENIZER_OFFLOAD_THRESHOLD_CHARS:-20000}
       QUOTA_RESERVATION_TTL_SECONDS: ${QUOTA_RESERVATION_TTL_SECONDS:-600}
+      BILLING_STREAM_BATCH_SIZE: ${BILLING_STREAM_BATCH_SIZE:-50}
+      BILLING_BLOCK_MS: ${BILLING_BLOCK_MS:-2000}
+      BILLING_CLAIM_IDLE_MS: ${BILLING_CLAIM_IDLE_MS:-60000}
+      BILLING_AUTOCLAIM_INTERVAL_SECONDS: ${BILLING_AUTOCLAIM_INTERVAL_SECONDS:-30}
+      BILLING_MAX_DELIVERIES: ${BILLING_MAX_DELIVERIES:-5}
+      RECONCILER_INTERVAL_SECONDS: ${RECONCILER_INTERVAL_SECONDS:-60}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import pathlib, tempfile; assert (pathlib.Path(tempfile.gettempdir()) / 'fluxgate_workers.ready').is_file()",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
     depends_on:
       mysql:
         condition: service_healthy

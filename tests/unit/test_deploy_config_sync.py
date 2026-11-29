@@ -36,6 +36,17 @@ EXPECTED_M3_FIELDS = {
     "rate_limit_fail_open",
     "tokenizer_offload_threshold_chars",
 }
+M4_BILLING_WORKER_FIELDS = sorted(
+    name for name in Settings.model_fields if name.startswith(("billing_", "reconciler_"))
+)
+EXPECTED_M4_BILLING_WORKER_FIELDS = {
+    "billing_stream_batch_size",
+    "billing_block_ms",
+    "billing_claim_idle_ms",
+    "billing_autoclaim_interval_seconds",
+    "billing_max_deliveries",
+    "reconciler_interval_seconds",
+}
 COMPOSE_DEFAULT = re.compile(r"^\$\{(?P<name>[A-Z0-9_]+):-(?P<default>[^}]*)\}$")
 
 
@@ -64,6 +75,19 @@ def _env_example() -> dict[str, str]:
 def _gateway_environment() -> dict[str, Any]:
     compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
     environment = compose["services"]["gateway"]["environment"]
+    assert isinstance(environment, dict)
+    return environment
+
+
+def _workers_service() -> dict[str, Any]:
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    service = compose["services"]["workers"]
+    assert isinstance(service, dict)
+    return service
+
+
+def _workers_environment() -> dict[str, Any]:
+    environment = _workers_service()["environment"]
     assert isinstance(environment, dict)
     return environment
 
@@ -125,5 +149,43 @@ def test_compose_gateway_passes_every_m3_setting_with_the_code_default(field: st
 
 @pytest.mark.parametrize("field", M3_GOVERNANCE_FIELDS)
 def test_readme_documents_every_m3_setting(field: str) -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert f"`{field.upper()}`" in readme
+
+
+def test_m4_billing_worker_field_list_matches_spec_6_10_4() -> None:
+    assert set(M4_BILLING_WORKER_FIELDS) == EXPECTED_M4_BILLING_WORKER_FIELDS
+
+
+def test_compose_workers_service_command_and_healthcheck_are_configured() -> None:
+    service = _workers_service()
+    assert service["command"] == ["python", "-m", "fluxgate.workers"]
+    assert "healthcheck" in service
+
+
+@pytest.mark.parametrize("field", [*M4_BILLING_WORKER_FIELDS, "quota_reservation_ttl_seconds"])
+def test_env_example_has_every_m4_setting_with_the_code_default(field: str) -> None:
+    env_name = field.upper()
+    values = _env_example()
+    assert env_name in values, f"{env_name} missing from .env.example"
+    _assert_raw_matches_default(values[env_name], Settings.model_fields[field].default)
+
+
+@pytest.mark.parametrize("service_name", ["gateway", "workers"])
+@pytest.mark.parametrize("field", [*M4_BILLING_WORKER_FIELDS, "quota_reservation_ttl_seconds"])
+def test_compose_app_services_pass_every_m4_setting_with_the_code_default(
+    service_name: str,
+    field: str,
+) -> None:
+    env_name = field.upper()
+    environment = _gateway_environment() if service_name == "gateway" else _workers_environment()
+    assert env_name in environment, f"{env_name} missing from docker-compose {service_name}"
+    match = COMPOSE_DEFAULT.match(str(environment[env_name]))
+    assert match is not None and match["name"] == env_name
+    _assert_raw_matches_default(match["default"], Settings.model_fields[field].default)
+
+
+@pytest.mark.parametrize("field", [*M4_BILLING_WORKER_FIELDS, "quota_reservation_ttl_seconds"])
+def test_readme_documents_every_m4_setting(field: str) -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert f"`{field.upper()}`" in readme

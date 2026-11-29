@@ -22,6 +22,14 @@ MAX_AUTH_L1_ENTRIES = 10_000_000
 MAX_RATE_LIMIT_DEFAULT_TOKENS = 1_000_000
 MAX_TOKENIZER_OFFLOAD_CHARS = 100_000_000
 
+# M4 异步账务消费与对账回收 Worker 参数边界（见 DEV_SPEC 6.10.4）
+MAX_BILLING_STREAM_BATCH_SIZE = 1000
+MIN_BILLING_BLOCK_MS = 50
+MAX_BILLING_BLOCK_MS = 60_000
+MIN_BILLING_CLAIM_IDLE_MS = 100
+MAX_BILLING_CLAIM_IDLE_MS = 3_600_000
+MAX_BILLING_DELIVERIES = 100
+
 
 def _is_placeholder_secret(value: str) -> bool:
     return value.strip().lower().startswith(_PLACEHOLDER_PREFIX)
@@ -282,6 +290,44 @@ class Settings(BaseSettings):
         description="额度预冻结凭证 TTL（秒）",
     )
 
+    # M4 异步账务消费与对账回收配置（对应 DEV_SPEC 第 6.10.4 章）
+    billing_stream_batch_size: int = Field(
+        default=50,
+        ge=1,
+        le=MAX_BILLING_STREAM_BATCH_SIZE,
+        description="账务 Stream 单次读取或 XAUTOCLAIM 认领的最大消息条数",
+    )
+    billing_block_ms: int = Field(
+        default=2000,
+        ge=MIN_BILLING_BLOCK_MS,
+        le=MAX_BILLING_BLOCK_MS,
+        description="账务消费者 XREADGROUP 阻塞等待新消息的超时时间（毫秒）",
+    )
+    billing_claim_idle_ms: int = Field(
+        default=60000,
+        ge=MIN_BILLING_CLAIM_IDLE_MS,
+        le=MAX_BILLING_CLAIM_IDLE_MS,
+        description="账务 Pending 消息可被 XAUTOCLAIM 接管的最小空闲时间（毫秒）",
+    )
+    billing_autoclaim_interval_seconds: int = Field(
+        default=30,
+        ge=1,
+        le=MAX_TTL_SECONDS,
+        description="账务消费者运行期定期执行 XAUTOCLAIM 扫描的间隔（秒）",
+    )
+    billing_max_deliveries: int = Field(
+        default=5,
+        ge=1,
+        le=MAX_BILLING_DELIVERIES,
+        description="账务消息最大投递/重试次数，达到上限仍失败则转入死信队列 stream:billing_dlq",
+    )
+    reconciler_interval_seconds: int = Field(
+        default=60,
+        ge=1,
+        le=MAX_TTL_SECONDS,
+        description="对账与僵尸预占回收器定时执行的周期（秒）",
+    )
+
     @model_validator(mode="before")
     @classmethod
     def _default_allow_private_upstream_urls(cls, data: object) -> object:
@@ -318,6 +364,12 @@ class Settings(BaseSettings):
         "rate_limit_default_max_tokens",
         "tokenizer_offload_threshold_chars",
         "quota_reservation_ttl_seconds",
+        "billing_stream_batch_size",
+        "billing_block_ms",
+        "billing_claim_idle_ms",
+        "billing_autoclaim_interval_seconds",
+        "billing_max_deliveries",
+        "reconciler_interval_seconds",
         mode="before",
     )
     @classmethod
