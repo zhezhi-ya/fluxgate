@@ -739,3 +739,327 @@ async def test_lifespan_registers_limiter_singleton_and_closes_before_redis(
         assert isinstance(app.state.limiter, Limiter)
 
     assert events == ["drain", "limiter", "upstream", "redis", "mysql"]
+
+
+# ------------------------------- M3 收尾：断路退避+探测门闩、移交状态机、n 倍数与池配置
+
+
+class _FakeClock:
+    def __init__(self, start: float = 100.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+
+async def test_limiter_backoff_fast_skips_and_half_open_gates_single_probe() -> None:
+    clock = _FakeClock()
+    probe_entered = asyncio.Event()
+    probe_gate = asyncio.Event()
+    mode = {"state": "fail_immediate"}
+
+    async def handler(_sha: str, args: tuple[Any, ...]) -> Any:
+        if args[0] != 3:
+            return 1
+        if mode["state"] == "fail_immediate":
+            raise TimeoutError("redis socket timeout")
+        if mode["state"] == "hang_fail":
+            probe_entered.set()
+            await probe_gate.wait()
+            raise TimeoutError("blackhole probe timeout")
+        if mode["state"] == "hang_ok":
+            probe_entered.set()
+            await probe_gate.wait()
+            return [0, 0]
+        return [0, 0]
+
+    redis = FakeRedis(handler)
+    limiter = Limiter(
+        redis,
+        _settings(rate_limit_fail_open=True),
+        timer=clock,
+        redis_retry_backoff_seconds=1.0,
+    )
+
+    # 1. 首次失败触发 1.0s 短退避
+    first = await limiter.acquire(CTX, "req-0", 10)
+    assert first.is_noop
+    assert len(_acquire_calls(redis)) == 1
+
+    # 2. 退避窗口内 50 个并发请求零等待直走 fail_open，完全不触碰 Redis
+    clock.now += 0.5
+    fast_leases = await asyncio.gather(*(limiter.acquire(CTX, f"fast-{i}", 10) for i in range(50)))
+    assert all(item.is_noop for item in fast_leases)
+    assert len(_acquire_calls(redis)) == 1
+
+    # 3. 退避到期瞬间（半开态）：30 个并发请求同时到达，仅放行 1 个协程探测，其余 29 个不排队等待
+    clock.now += 0.6
+    mode["state"] = "hang_fail"
+    tasks = [asyncio.create_task(limiter.acquire(CTX, f"burst-{i}", 10)) for i in range(30)]
+    await asyncio.wait_for(probe_entered.wait(), timeout=1.0)
+    await asyncio.sleep(0.01)
+    done_while_probing = [t for t in tasks if t.done()]
+    assert len(done_while_probing) == 29
+    assert all(t.result().is_noop for t in done_while_probing)
+    assert len(_acquire_calls(redis)) == 2  # 仅增加 1 次探测调用
+
+    # 探测失败 -> 续期 1.0s 退避并释放门闩
+    probe_gate.set()
+    all_burst = await asyncio.gather(*tasks)
+    assert all(item.is_noop for item in all_burst)
+
+    # 续期后的新退避窗口内再次跳过 Redis
+    clock.now += 0.4
+    assert (await limiter.acquire(CTX, "still-down", 10)).is_noop
+    assert len(_acquire_calls(redis)) == 2
+
+    # 4. 下一轮退避到期探测成功 -> 清零退避恢复正常限流
+    probe_entered.clear()
+    probe_gate.clear()
+    clock.now += 0.7
+    mode["state"] = "hang_ok"
+    recover_task = asyncio.create_task(limiter.acquire(CTX, "probe-ok", 10))
+    await asyncio.wait_for(probe_entered.wait(), timeout=1.0)
+    # 探测尚未返回前，并发请求仍快速走降级
+    bypass_during_ok_probe = await limiter.acquire(CTX, "bypass-ok", 10)
+    assert bypass_during_ok_probe.is_noop
+    probe_gate.set()
+    recovered_lease = await recover_task
+    assert not recovered_lease.is_noop
+    assert len(_acquire_calls(redis)) == 3
+
+    # 恢复后所有请求正常走 Redis
+    mode["state"] = "ok"
+    normal_leases = await asyncio.gather(*(limiter.acquire(CTX, f"ok-{i}", 10) for i in range(5)))
+    assert all(not item.is_noop for item in normal_leases)
+    assert len(_acquire_calls(redis)) == 8
+
+
+async def test_limiter_cancelled_probe_keeps_latch_until_inflight_finishes() -> None:
+    clock = _FakeClock()
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+    tripped = False
+
+    async def handler(_sha: str, args: tuple[Any, ...]) -> Any:
+        nonlocal tripped
+        if args[0] != 3:
+            return 1
+        if not tripped:
+            tripped = True
+            raise TimeoutError("initial trip")
+        entered.set()
+        await gate.wait()
+        return [0, 0]
+
+    redis = FakeRedis(handler)
+    limiter = Limiter(redis, _settings(), timer=clock, redis_retry_backoff_seconds=1.0)
+    assert (await limiter.acquire(CTX, "trip", 50)).is_noop
+
+    clock.now += 1.1
+    probe = asyncio.create_task(limiter.acquire(CTX, "cancelled-probe", 50))
+    await asyncio.wait_for(entered.wait(), timeout=1.0)
+    probe.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await probe
+
+    # 底层 EVALSHA 仍在途：门闩保持闭合，新请求不冲连接池
+    assert (await limiter.acquire(CTX, "while-hung", 50)).is_noop
+    assert len(_acquire_calls(redis)) == 2
+
+    # 底层 EVALSHA 返回成功：自动清零退避并回收孤儿租约
+    gate.set()
+    await limiter.aclose()
+    await asyncio.sleep(0.02)
+    await limiter.aclose()
+    assert len(_release_calls(redis)) == 1
+    next_lease = await limiter.acquire(CTX, "after-heal", 50)
+    assert not next_lease.is_noop
+
+
+async def test_lease_handoff_to_settlement_keeps_renew_loop_alive_and_skips_redis_release() -> None:
+    redis = FakeRedis(lambda sha, args: [0, 0] if args[0] == 3 else 1)
+    lease = _fast_lease(redis, interval=0.01)
+    renew_task = asyncio.create_task(lease.renew_loop())
+    await asyncio.sleep(0.03)
+    before_handoff = len(_renew_calls(redis))
+    assert before_handoff >= 1
+
+    # 首次移交成功，置 _release_claimed=True，但 _stopped 仍为 False
+    assert lease.handoff_to_settlement() is True
+    assert lease.release_claimed is True
+    assert lease.stopped is False
+    assert lease.released is False
+    # 重复移交幂等返回 False
+    assert lease.handoff_to_settlement() is False
+
+    # 移交后流式续租照常继续运行
+    await asyncio.sleep(0.04)
+    assert not renew_task.done()
+    assert len(_renew_calls(redis)) > before_handoff
+
+    # 此后调用 release_for_result / release 仅置 _stopped=True 停续租，不调释放脚本
+    await lease.release_for_result(_result(usage=Usage(2, 3, 5)), prompt_tokens_est=2)
+    await lease.release(999)
+    assert lease.stopped is True
+    assert lease.released is True
+    assert lease.refunded_tokens == 0
+    await asyncio.wait_for(renew_task, timeout=1.0)
+    assert _release_calls(redis) == []
+
+
+async def test_lease_handoff_returns_false_after_release() -> None:
+    redis = FakeRedis()
+    lease = await _lease(redis)
+    await lease.release(200)
+    assert lease.released is True
+    assert lease.handoff_to_settlement() is False
+    assert len(_release_calls(redis)) == 1
+
+
+async def test_chat_endpoint_multiplies_max_output_estimate_by_choice_count_n(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fluxgate.api.v1 import chat as chat_module
+
+    class StubAuth(KeyAuthenticator):
+        def __init__(self) -> None:
+            pass
+
+        async def authenticate(self, raw_key: str) -> AuthContext:
+            return CTX
+
+    async def no_channel(_session: Any, _model: str) -> Any:
+        raise NotFoundError("Model not found", code="model_not_found")
+
+    monkeypatch.setattr(chat_module, "select_channel", no_channel)
+    redis = FakeRedis()
+    app = create_app()
+    app.state.key_authenticator = StubAuth()
+    app.state.limiter = _limiter(redis, rate_limit_default_max_tokens=1024)
+    app.state.upstream_client = httpx.AsyncClient()
+    app.state.mysql_sessionmaker = _dummy_sessionmaker()
+    headers = {"Authorization": "Bearer fg-validtoken123456"}
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as c:
+            await c.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 100,
+                },
+                headers=headers,
+            )
+            await c.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 100,
+                    "n": 8,
+                },
+                headers=headers,
+            )
+            await c.post(
+                "/v1/chat/completions",
+                json={"model": "m", "messages": [{"role": "user", "content": "hi"}], "n": 4},
+                headers=headers,
+            )
+        acquires = _acquire_calls(redis)
+        est_n1 = acquires[0][7]
+        est_n8 = acquires[1][7]
+        est_default_n4 = acquires[2][7]
+        prompt_only = est_n1 - 100
+        assert est_n8 == prompt_only + 100 * 8
+        assert est_default_n4 == prompt_only + 1024 * 4
+        # 404 回滚时全额回补乘以 n 后的 est_tokens
+        assert [r[4] for r in _release_calls(redis)] == [est_n1, est_n8, est_default_n4]
+    finally:
+        await app.state.upstream_client.aclose()
+
+
+def test_create_redis_pool_caps_wait_timeout_at_1s_and_accepts_max_connections() -> None:
+    from fluxgate.storage.redis.client import create_redis_client, create_redis_pool
+
+    default_cfg = Settings(_env_file=None)
+    assert default_cfg.redis_socket_timeout == 5.0
+    pool_default: Any = create_redis_pool(default_cfg)
+    assert pool_default.timeout == 1.0
+    assert pool_default.max_connections == default_cfg.redis_max_connections
+
+    fast_cfg = Settings(_env_file=None, redis_socket_timeout=0.25)
+    pool_fast: Any = create_redis_pool(fast_cfg)
+    assert pool_fast.timeout == 0.25
+
+    listener_client = create_redis_client(default_cfg, max_connections=2)
+    assert listener_client.connection_pool.max_connections == 2
+
+
+async def test_lifespan_preloads_lua_scripts_and_limits_listener_pool_connections(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from redis.asyncio import Redis as RealRedis
+
+    from fluxgate.storage.redis.lua_registry import get_lua_registry, list_available_lua_scripts
+
+    loaded_scripts: list[str] = []
+
+    class PreloadSpyRedis:
+        async def script_load(self, script: str) -> str:
+            loaded_scripts.append(script)
+            return "a" * 40
+
+        async def evalsha(self, sha: str, numkeys: int, *keys_and_args: Any) -> Any:
+            return [0, 0]
+
+    class FakeUpstreamClient:
+        async def aclose(self) -> None:
+            return None
+
+    async def noop_drain(_timeout: float) -> int:
+        return 0
+
+    async def noop_close(_res: object) -> None:
+        return None
+
+    monkeypatch.setattr(main, "setup_logging", lambda _level: None)
+    monkeypatch.setattr(main, "init_mysql", lambda _settings: ("engine", "sessionmaker"))
+    monkeypatch.setattr(main, "init_redis", lambda _settings: PreloadSpyRedis())
+    monkeypatch.setattr(main, "create_upstream_client", lambda _settings: FakeUpstreamClient())
+    monkeypatch.setattr(main, "drain_background_tasks", noop_drain)
+    monkeypatch.setattr(main, "close_redis", noop_close)
+    monkeypatch.setattr(main, "close_mysql", noop_close)
+
+    async with main.lifespan(FastAPI()):
+        assert len(loaded_scripts) == len(list_available_lua_scripts())
+
+    # 验证真实 Redis 实例分支为 listener_redis 传入 max_connections=2
+    created_max_conns: list[int | None] = []
+    dummy_real_redis = RealRedis.from_url("redis://127.0.0.1:1/0", decode_responses=True)
+
+    class _ListenerStub:
+        async def aclose(self, **_kw: Any) -> None:
+            return None
+
+    def spy_create_redis_client(
+        _settings: Any = None, *, pool: Any = None, max_connections: int | None = None
+    ) -> Any:
+        created_max_conns.append(max_connections)
+        return _ListenerStub()
+
+    async def fake_preload(_self: Any, _names: Any = None) -> dict[str, str]:
+        return {}
+
+    try:
+        monkeypatch.setattr(main, "init_redis", lambda _settings: dummy_real_redis)
+        monkeypatch.setattr(main, "create_redis_client", spy_create_redis_client)
+        monkeypatch.setattr(
+            get_lua_registry(dummy_real_redis), "preload", lambda: fake_preload(None)
+        )
+        async with main.lifespan(FastAPI()):
+            assert created_max_conns == [2]
+    finally:
+        await dummy_real_redis.aclose()

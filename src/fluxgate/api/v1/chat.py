@@ -95,7 +95,7 @@ async def create_chat_completion(
     max_out = (
         body.max_tokens if body.max_tokens is not None else settings.rate_limit_default_max_tokens
     )
-    est_tokens = prompt_est + max_out
+    est_tokens = prompt_est + max_out * (body.n or 1)
 
     # 服务端生成的唯一内部请求标识（DEV_SPEC 第 9 章强约束 1，禁止使用客户端 X-Request-ID）
     internal_request_id = str(uuid.uuid4())

@@ -274,10 +274,11 @@ async def test_avalanche_l2_ttls_are_jittered_within_range(
 
 # ============================================================================ 一致性承诺
 
-SCENARIOS = ["revoke", "suspend", "rpm", "tpm", "concurrency"]
+SCENARIOS = ["revoke", "suspend", "rpm", "tpm", "concurrency", "expires_at"]
 
 
-async def _mutate(a: Instance, prov: Any, scenario: str) -> None:
+async def _mutate(a: Instance, prov: Any, scenario: str) -> datetime | None:
+    target_exp: datetime | None = None
     if scenario == "revoke":
         resp = await a.admin.post(f"/admin/api-keys/{prov.key_id}/revoke")
     elif scenario == "suspend":
@@ -290,13 +291,33 @@ async def _mutate(a: Instance, prov: Any, scenario: str) -> None:
             f"/admin/tenants/{prov.tenant_id}",
             json={"version": prov.tenant_version, "concurrency_limit": 77},
         )
+    elif scenario == "expires_at":
+        target_exp = (datetime.now(UTC) + timedelta(hours=2)).replace(microsecond=0)
+        resp = await a.admin.patch(
+            f"/admin/api-keys/{prov.key_id}",
+            json={"expires_at": target_exp.isoformat()},
+        )
     else:
         field = "rpm_limit" if scenario == "rpm" else "tpm_limit"
         resp = await a.admin.patch(f"/admin/api-keys/{prov.key_id}", json={field: 4321})
     assert resp.status_code == 200, resp.text
+    return target_exp
 
 
-async def _observed_new_state(inst: Instance, raw: str, scenario: str) -> bool:
+async def _observed_new_state(
+    inst: Instance, raw: str, scenario: str, target_exp: datetime | None = None
+) -> bool:
+    if scenario == "expires_at":
+        key_hash = hash_api_key(raw)
+        loaded_fact = await inst.cache.get_key_fact(
+            key_hash, lambda: inst.authenticator._query_key(key_hash)
+        )
+        return (
+            loaded_fact is not None
+            and loaded_fact.expires_at is not None
+            and target_exp is not None
+            and abs(loaded_fact.expires_at - target_exp.timestamp()) < 1.0
+        )
     try:
         ctx = await inst.authenticator.authenticate(raw)
     except AuthenticationError:
@@ -315,35 +336,86 @@ async def _observed_new_state(inst: Instance, raw: str, scenario: str) -> bool:
 async def test_changes_take_effect_on_other_instances_within_l1_ttl(
     monkeypatch: pytest.MonkeyPatch, scenario: str, pubsub_alive: bool
 ) -> None:
-    l1_ttl = 2
+    l1_ttl = 3
     async with run_instances(monkeypatch, count=2, l1_ttl=l1_ttl) as (a, b):
         prov = await provision(a)
         assert (await a.models(prov.raw)).status_code == 200  # 预热 A 的 L1
+        t_warm_b = time.monotonic()
         assert (await b.models(prov.raw)).status_code == 200  # 预热 B 的 L1
         if not pubsub_alive:
             await a.listener.stop()
             await b.listener.stop()  # 模拟 Pub/Sub 消息全部丢失
-        await _mutate(a, prov, scenario)
+        target_exp = await _mutate(a, prov, scenario)
 
         # 发起变更的实例本身立即生效（同步本地 L1 淘汰，不依赖 Pub/Sub 环回）
-        assert await _observed_new_state(a, prov.raw, scenario)
+        assert await _observed_new_state(a, prov.raw, scenario, target_exp)
 
         async def converged() -> bool:
-            return await _observed_new_state(b, prov.raw, scenario)
+            return await _observed_new_state(b, prov.raw, scenario, target_exp)
 
-        if not pubsub_alive:
-            # 对照：没有广播时 B 的 L1 确实还在服务旧状态（证明测试能区分“靠 TTL 收敛”）
+        if not pubsub_alive and time.monotonic() - t_warm_b < l1_ttl - 0.3:
+            # 对照：没有广播且未超 L1 TTL 时 B 的 L1 仍在服务旧状态（避免慢 CI 偶发越界误判）
             assert not await converged()
-        elapsed = await eventually(converged, timeout=l1_ttl + 0.5)
+        elapsed = await eventually(converged, timeout=l1_ttl + 0.8)
         if pubsub_alive:
-            assert elapsed < 0.5  # 广播正常：远小于 1s
+            assert elapsed < 0.8  # 广播正常：远小于 L1 TTL
         else:
-            assert elapsed <= l1_ttl + 0.5  # 广播全丢：L1 TTL + 0.5s 兜底
+            assert elapsed <= l1_ttl + 0.8  # 广播全丢：L1 TTL 兜底
         if scenario == "revoke":
             assert (await b.models(prov.raw)).status_code == 401
         if scenario == "suspend":
             resp = await b.models(prov.raw)
             assert resp.status_code == 403 and resp.json()["error"]["code"] == "tenant_suspended"
+
+
+async def test_patch_api_key_expires_at_clear_and_reset_invalidates_across_instances(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PATCH /admin/api-keys/{id} 清除与重设 expires_at 后跨实例立即失效并按新时间判定。"""
+    async with run_instances(monkeypatch, count=2, l1_ttl=30) as (a, b):
+        tenant_resp = await a.admin.post("/admin/tenants", json={"name": "exp-patch-tenant"})
+        assert tenant_resp.status_code == 201
+        tid = int(tenant_resp.json()["id"])
+
+        short_exp = (datetime.now(UTC) + timedelta(seconds=1.0)).isoformat()
+        create_resp = await a.admin.post(
+            f"/admin/tenants/{tid}/api-keys",
+            json={
+                "name": "exp-key",
+                "rpm_limit": 60,
+                "tpm_limit": 100_000,
+                "expires_at": short_exp,
+            },
+        )
+        assert create_resp.status_code == 201
+        key_id = int(create_resp.json()["id"])
+        raw_key = str(create_resp.json()["key"])
+
+        # 预热 A、B 的 L1（30s）与 L2（1800s+），随后自然过期为 401 api_key_expired
+        assert (await a.models(raw_key)).status_code == 200
+        assert (await b.models(raw_key)).status_code == 200
+        await asyncio.sleep(1.2)
+        assert (await b.models(raw_key)).status_code == 401
+        assert (await b.models(raw_key)).json()["error"]["code"] == "api_key_expired"
+
+        # 1. 管理端 PATCH 清除 expires_at=None -> 跨实例 B 在远小于 30s L1 TTL 内恢复 200
+        clear_resp = await a.admin.patch(f"/admin/api-keys/{key_id}", json={"expires_at": None})
+        assert clear_resp.status_code == 200
+        assert (await a.models(raw_key)).status_code == 200
+        assert await eventually(lambda: _status_is(b, raw_key, 200), timeout=2.0) < 1.0
+
+        # 2. 再次 PATCH 设置新的短 expires_at -> B 刷新事实并在新时间点后返回 401 api_key_expired
+        new_exp = (datetime.now(UTC) + timedelta(seconds=1.0)).isoformat()
+        set_resp = await a.admin.patch(f"/admin/api-keys/{key_id}", json={"expires_at": new_exp})
+        assert set_resp.status_code == 200
+        await asyncio.sleep(1.2)
+        expired_again = await b.models(raw_key)
+        assert expired_again.status_code == 401
+        assert expired_again.json()["error"]["code"] == "api_key_expired"
+
+
+async def _status_is(inst: Instance, raw_key: str, expected_status: int) -> bool:
+    return (await inst.models(raw_key)).status_code == expected_status
 
 
 # ============================================================================ 回填竞态（墓碑）

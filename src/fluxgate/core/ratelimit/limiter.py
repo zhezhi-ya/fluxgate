@@ -13,6 +13,7 @@ import asyncio
 import logging
 import math
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Final
 
 from redis.exceptions import RedisError
@@ -49,6 +50,7 @@ _KNOWN_REJECT_CODES: Final = frozenset({CODE_RPM, CODE_TPM, CODE_CONCURRENCY, CO
 
 # acquire 之后的 renew / release 单次超时，避免 Redis 半开连接无限期拖住停机排空
 _POST_ACQUIRE_TIMEOUT_S: Final = 5.0
+REDIS_RETRY_BACKOFF_SECONDS: Final = 1.0
 _WARN_INTERVAL_S: Final = 30.0
 _last_warn_at: dict[str, float] = {}
 
@@ -57,14 +59,18 @@ _REDIS_FAILURES: Final = (RedisError, OSError, TimeoutError)
 
 
 def _warn_throttled(
-    key: str, message: str, *args: object, exc: BaseException | None = None
+    key: str,
+    message: str,
+    *args: object,
+    exc: BaseException | None = None,
+    now: float | None = None,
 ) -> None:
     """按 ``key`` 限频输出 WARNING，防止 Redis 故障期间高频刷屏。"""
-    now = time.monotonic()
+    current = time.monotonic() if now is None else now
     last = _last_warn_at.get(key)
-    if last is not None and now - last < _WARN_INTERVAL_S:
+    if last is not None and current - last < _WARN_INTERVAL_S:
         return
-    _last_warn_at[key] = now
+    _last_warn_at[key] = current
     logger.warning(message, *args, exc_info=exc)
 
 
@@ -118,10 +124,15 @@ class RateLimitExceededError(BaseRateLimitExceededError):
 class Lease:
     """一次 ``Limiter.acquire`` 成功后持有的限流租约句柄。
 
-    并发与取消安全：
-    - ``release`` 在首个 ``await`` 前同步置位 ``_released``，多次或并发调用仅执行一次释放与回补；
-    - 实际释放包裹在独立任务并经 ``asyncio.shield`` 保护，调用方遭遇二次取消亦不会丢失释放；
-    - ``renew_loop`` 在 ``_released`` 置位或成员在 Redis 中消失后停止，``rate_limit_renew.lua``
+    状态机与并发/取消安全：
+    - 内部状态拆分为正交的 ``_stopped``（控制 ``renew_loop`` 退出）与 ``_release_claimed``
+      （控制 Redis 并发槽释放与 TPM 回补执行权）；
+    - ``handoff_to_settlement()`` 将释放权移交给下游原子结算脚本（如 ``quota_settle.lua``）：
+      首次调用置 ``_release_claimed = True`` 返回 ``True``，**不置** ``_stopped = True``，
+      使流式续租照常运行；此后 ``release()`` 仅置 ``_stopped = True`` 停止续租，不再执行释放脚本；
+    - 未移交时 ``release()`` 同步置位 ``_stopped`` 与 ``_release_claimed``，在独立任务 +
+      ``asyncio.shield`` 保护下仅执行一次释放与回补；
+    - ``renew_loop`` 在 ``_stopped`` 置位或成员在 Redis 中消失后停止，``rate_limit_renew.lua``
       使用 ``ZADD XX`` 保证永不复活已释放/已清理成员。
     """
 
@@ -145,7 +156,8 @@ class Lease:
         self.est_tokens = est_tokens
         self._lease_ttl_ms = lease_ttl_ms
         self._renew_interval_s = renew_interval_s
-        self._released = False
+        self._stopped = False
+        self._release_claimed = False
         self.refunded_tokens = 0
 
     @classmethod
@@ -168,16 +180,35 @@ class Lease:
 
     @property
     def released(self) -> bool:
-        return self._released
+        return self._stopped and self._release_claimed
+
+    @property
+    def stopped(self) -> bool:
+        return self._stopped
+
+    @property
+    def release_claimed(self) -> bool:
+        return self._release_claimed
+
+    def handoff_to_settlement(self) -> bool:
+        """声明由外部结算脚本接管 Redis 并发租约释放与 TPM 回补所有权。
+
+        首次成功声明置 ``_release_claimed = True`` 并返回 ``True``（保留 ``_stopped = False``
+        以维持 ``renew_loop`` 周期续租）；此前已释放或重复移交时返回 ``False``。
+        """
+        if self._release_claimed:
+            return False
+        self._release_claimed = True
+        return True
 
     async def renew_loop(self) -> None:
-        """周期续租并发槽直至被取消、租约已释放或成员已不存在；Redis 故障仅限频告警并继续重试。"""
+        """周期续租并发槽直至被取消、租约已停止或成员已不存在；Redis 故障仅限频告警并继续重试。"""
         limiter = self._limiter
         if limiter is None:
             return
-        while not self._released:
+        while not self._stopped:
             await asyncio.sleep(self._renew_interval_s)
-            if self._released:
+            if self._stopped:
                 return
             try:
                 async with asyncio.timeout(_POST_ACQUIRE_TIMEOUT_S):
@@ -201,10 +232,11 @@ class Lease:
                 return
 
     async def release(self, refund_tokens: int = 0) -> None:
-        """幂等释放并发租约并回补 TPM（``refund_tokens > 0`` 时回补，RPM 不回补）；永不抛异常。"""
-        if self._released:
+        """幂等停止续租，并在释放权未移交时释放并发租约及回补 TPM（RPM 不回补）；永不抛异常。"""
+        self._stopped = True
+        if self._release_claimed:
             return
-        self._released = True
+        self._release_claimed = True
         limiter = self._limiter
         if limiter is None:
             return
@@ -214,7 +246,10 @@ class Lease:
         await asyncio.shield(task)
 
     async def release_for_result(self, result: "StreamResult", prompt_tokens_est: int) -> None:
-        """按 ``StreamResult`` 计算回补量并释放租约（计算异常时退化为 ``refund=0`` 仍释放）。"""
+        """按 ``StreamResult`` 计算回补量并释放租约（若释放权已移交则仅停止续租）。"""
+        if self._release_claimed:
+            self._stopped = True
+            return
         refund = 0
         if not self.is_noop:
             try:
@@ -244,11 +279,30 @@ class Lease:
 
 
 class Limiter:
-    """多维原子限流器进程级单例（挂载于 ``app.state.limiter``）。"""
+    """多维原子限流器进程级单例（挂载于 ``app.state.limiter``）。
 
-    def __init__(self, redis: RedisScriptClient, settings: Settings | None = None) -> None:
+    内置短退避窗口（``_redis_down_until``，默认 1.0s）与半开单协程探测门闩（``_probing``）：
+    - Redis 故障后退避期内并发请求零等待直走 ``_on_backend_failure``，不挤压连接池；
+    - 退避到期后仅放行 1 个协程探测 Redis：探测成功清零退避恢复全流量，探测失败续期退避，
+      探测未返回前其余并发协程继续走快速降级路径。
+    """
+
+    def __init__(
+        self,
+        redis: RedisScriptClient,
+        settings: Settings | None = None,
+        *,
+        timer: Callable[[], float] = time.monotonic,
+        redis_retry_backoff_seconds: float = REDIS_RETRY_BACKOFF_SECONDS,
+    ) -> None:
         self._registry: LuaScriptRegistry = get_lua_registry(redis)
         self._settings = settings if settings is not None else get_settings()
+        self._timer = timer
+        self._backoff = redis_retry_backoff_seconds
+        self._redis_down_until = 0.0
+        self._degraded = False
+        self._probing = False
+        self._last_backend_exc: BaseException | None = None
         self._pending: set[asyncio.Future[Any]] = set()
 
     @property
@@ -270,6 +324,18 @@ class Limiter:
         pending = [t for t in self._pending if not t.done()]
         if pending:
             await asyncio.wait(pending, timeout=timeout)
+
+    def _mark_degraded(self, exc: BaseException) -> None:
+        self._degraded = True
+        self._redis_down_until = self._timer() + self._backoff
+        self._probing = False
+        self._last_backend_exc = exc
+
+    def _mark_healthy(self) -> None:
+        self._degraded = False
+        self._redis_down_until = 0.0
+        self._probing = False
+        self._last_backend_exc = None
 
     def _make_lease(self, ctx: AuthContext, member: str, est_tokens: int) -> Lease:
         settings = self._settings
@@ -307,17 +373,31 @@ class Limiter:
         code, retry_after_ms = raw
         return int(code), int(retry_after_ms)
 
-    def _release_orphan(
+    def _on_cancelled_acquire_done(
         self,
         ctx: AuthContext,
         member: str,
         est_tokens: int,
+        is_probe: bool,
         task: "asyncio.Future[tuple[int, int]]",
     ) -> None:
-        """acquire 等待途中被取消时，若底层 EVALSHA 已成功则立即释放租约并全额回补预扣 TPM。"""
-        if task.cancelled() or task.exception() is not None:
+        """acquire 等待途中被取消后，待后台 EVALSHA 完成时结算探测门闩并回收孤儿租约。"""
+        if task.cancelled():
+            if is_probe:
+                self._probing = False
+            return
+        exc = task.exception()
+        if exc is not None:
+            if isinstance(exc, (*_REDIS_FAILURES, TypeError, ValueError)):
+                self._mark_degraded(exc)
+            elif is_probe:
+                self._probing = False
             return
         code, _ = task.result()
+        if code == CODE_OK or code in _KNOWN_REJECT_CODES:
+            self._mark_healthy()
+        else:
+            self._mark_degraded(ValueError(f"Unexpected rate_limit return code: {code}"))
         if code == CODE_OK:
             lease = self._make_lease(ctx, member, est_tokens)
             self.track(asyncio.ensure_future(lease.release(est_tokens)))
@@ -328,6 +408,14 @@ class Limiter:
         ``request_id`` 须为服务端生成的 ``internal_request_id``（强约束 1，禁止用客户端请求头）。
         """
         est = max(1, int(est_tokens))
+        is_probe = False
+        if self._degraded:
+            if self._probing or self._timer() < self._redis_down_until:
+                cached_exc = self._last_backend_exc or TimeoutError("Redis circuit breaker open")
+                return self._on_backend_failure(cached_exc, est)
+            self._probing = True
+            is_probe = True
+
         task: asyncio.Future[tuple[int, int]] = asyncio.ensure_future(
             self._call_acquire(ctx, request_id, est)
         )
@@ -335,17 +423,26 @@ class Limiter:
             code, retry_after_ms = await asyncio.shield(task)
         except asyncio.CancelledError:
             self.track(task)
-            task.add_done_callback(lambda t: self._release_orphan(ctx, request_id, est, t))
+            task.add_done_callback(
+                lambda t: self._on_cancelled_acquire_done(ctx, request_id, est, is_probe, t)
+            )
             raise
         except (*_REDIS_FAILURES, TypeError, ValueError) as exc:
+            self._mark_degraded(exc)
             return self._on_backend_failure(exc, est)
+        except BaseException:
+            if is_probe:
+                self._probing = False
+            raise
 
         if code == CODE_OK:
+            self._mark_healthy()
             return self._make_lease(ctx, request_id, est)
         if code not in _KNOWN_REJECT_CODES:
-            return self._on_backend_failure(
-                ValueError(f"Unexpected rate_limit return code: {code}"), est
-            )
+            bad_code_exc = ValueError(f"Unexpected rate_limit return code: {code}")
+            self._mark_degraded(bad_code_exc)
+            return self._on_backend_failure(bad_code_exc, est)
+        self._mark_healthy()
         limit = {
             CODE_RPM: ctx.rpm_limit,
             CODE_TPM: ctx.tpm_limit,
@@ -355,12 +452,14 @@ class Limiter:
         raise RateLimitExceededError(code, retry_after_ms, limit=limit, est_tokens=est)
 
     def _on_backend_failure(self, exc: BaseException, est_tokens: int) -> Lease:
+        now = self._timer()
         if self._settings.rate_limit_fail_open:
             _warn_throttled(
                 "acquire_failed_open",
                 "Rate limiter backend unavailable (%s); failing open (rate_limit_fail_open=true)",
                 type(exc).__name__,
                 exc=exc,
+                now=now,
             )
             return Lease.noop(est_tokens)
         _warn_throttled(
@@ -369,6 +468,7 @@ class Limiter:
             "(rate_limit_fail_open=false)",
             type(exc).__name__,
             exc=exc,
+            now=now,
         )
         raise ServiceUnavailableError("Rate limiting backend is unavailable") from None
 

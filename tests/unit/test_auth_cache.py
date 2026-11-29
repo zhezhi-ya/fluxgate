@@ -768,3 +768,208 @@ async def test_best_effort_invalidation_clears_local_l1_and_warns_safely_on_redi
     assert "2" not in cache._tenants.l1
     assert caplog.text.count("cache invalidation failed") == 2
     assert raw not in caplog.text and kh not in caplog.text
+
+
+# ------------------------------------ M3 收尾：半开单协程探测门闩、注入时钟锁超时与管理端细节
+
+
+async def test_auth_cache_half_open_probe_latch_allows_only_one_probe_on_backoff_expiry() -> None:
+    clock = FakeClock()
+    probe_entered = asyncio.Event()
+    probe_gate = asyncio.Event()
+    probe_should_succeed = False
+
+    class _ProbeRedis(_StubRedis):
+        def __init__(self) -> None:
+            super().__init__()
+            self.get_calls = 0
+
+        async def get(self, key: str) -> str | None:
+            self.get_calls += 1
+            if self.get_calls == 1:
+                raise ConnectionError("initial outage")
+            if not probe_should_succeed:
+                probe_entered.set()
+                await probe_gate.wait()
+                raise TimeoutError("blackhole timeout")
+            probe_entered.set()
+            await probe_gate.wait()
+            return self.kv.get(key)
+
+    stub = _ProbeRedis()
+    cache = AuthCache(
+        Settings(_env_file=None),
+        stub,
+        timer=clock,
+        redis_retry_backoff_seconds=1.0,
+    )
+
+    async def loader() -> tuple[KeyFact | None, TenantFact | None]:
+        return KEY, TENANT
+
+    # 1. 首次触发降级退避
+    assert await cache.get_key_fact("init" * 16, loader) == KEY
+    assert stub.get_calls == 1
+    assert cache.stats.redis_degraded == 1
+
+    # 2. 退避到期瞬间：25 个不同冷 Key 并发进入，仅放行 1 个协程探测 Redis，其余 24 个零等待直查回源
+    clock.now += 1.1
+    tasks = [asyncio.create_task(cache.get_key_fact(f"{i:064x}", loader)) for i in range(1, 26)]
+    await asyncio.wait_for(probe_entered.wait(), timeout=1.0)
+    await asyncio.sleep(0.01)
+    done_fast = [t for t in tasks if t.done()]
+    assert len(done_fast) == 24
+    assert all(t.result() == KEY for t in done_fast)
+    assert stub.get_calls == 2  # 仅增加 1 次探测 get
+
+    # 探测失败 -> 续期退避
+    probe_gate.set()
+    assert await asyncio.gather(*tasks) == [KEY] * 25
+    assert cache.stats.redis_degraded == 2
+
+    # 3. 下一轮退避到期探测成功 -> 恢复 L2 读写
+    probe_entered.clear()
+    probe_gate.clear()
+    probe_should_succeed = True
+    clock.now += 1.1
+    recover_key = "a" * 64
+    recover_task = asyncio.create_task(cache.get_key_fact(recover_key, loader))
+    await asyncio.wait_for(probe_entered.wait(), timeout=1.0)
+    # 探测在途时并发冷 Key 仍快速降级
+    assert await cache.get_key_fact("b" * 64, loader) == KEY
+    assert stub.get_calls == 3
+    probe_gate.set()
+    assert await recover_task == KEY
+    assert f"auth:apikey:{recover_key}" in stub.kv
+
+
+async def test_lock_wait_deadline_uses_injected_timer() -> None:
+    clock = FakeClock()
+    stub = _StubRedis()
+    h = "9" * 64
+    stub.kv[f"auth:lock:{h}"] = "stuck-holder"
+
+    orig_get = stub.get
+
+    async def advancing_get(key: str) -> str | None:
+        # 第 1 次为初检 L2 miss；后续每次轮询推进虚拟时钟 0.4s，无需真实等待 1.0s
+        if stub.events.count(f"redis.get:{key}") >= 1:
+            clock.now += 0.4
+        return await orig_get(key)
+
+    stub.get = advancing_get  # type: ignore[method-assign]
+    cache = AuthCache(
+        Settings(_env_file=None),
+        stub,
+        timer=clock,
+        poll_interval=0.001,
+        lock_wait_seconds=1.0,
+    )
+
+    async def loader() -> tuple[KeyFact | None, TenantFact | None]:
+        return KEY, TENANT
+
+    assert await asyncio.wait_for(cache.get_key_fact(h, loader), timeout=0.3) == KEY
+    assert cache.stats.lock_wait_fallback == 1
+
+
+async def test_revoke_already_inactive_key_skips_redis_broadcast_and_recharge_uses_override() -> (
+    None
+):
+    from datetime import UTC, datetime
+
+    from starlette.responses import Response
+
+    from fluxgate.api.admin.api_keys import revoke_api_key
+    from fluxgate.api.admin.schemas.tenants import RechargeRequest
+    from fluxgate.api.admin.tenants import recharge_tenant
+    from fluxgate.api.deps import get_redis
+    from fluxgate.storage.mysql.models import ApiKey
+    from fluxgate.storage.mysql.repositories.ledgers import LedgerRepository, RechargeResult
+
+    kh = "7" * 64
+    stub = _StubRedis()
+    app = FastAPI()
+    cache = make_cache(redis=stub)
+    cache._keys.l1[kh] = KeyFact(5, 2, 60, 1000, None, False)
+    stub.kv[f"auth:apikey:{kh}"] = encode_key_fact(KeyFact(5, 2, 60, 1000, None, False))
+    app.state.auth_cache = cache
+    app.state.redis = stub
+    req = Request({"type": "http", "app": app, "headers": [], "state": {}})
+
+    inactive_row = ApiKey(
+        id=5,
+        tenant_id=2,
+        name="revoked",
+        key_prefix="fg-12345",
+        key_hash=kh,
+        rpm_limit=60,
+        tpm_limit=1000,
+        expires_at=None,
+        is_active=False,
+        created_at=datetime.now(UTC),
+        updated_at=datetime.now(UTC),
+    )
+
+    class _FakeKeySession:
+        def __init__(self) -> None:
+            self.committed = False
+
+        async def get(self, _model: Any, _ident: Any) -> ApiKey:
+            return inactive_row
+
+        async def flush(self) -> None:
+            raise AssertionError("inactive key should not flush")
+
+        async def commit(self) -> None:
+            self.committed = True
+
+    key_session = _FakeKeySession()
+    res = await revoke_api_key(5, req, key_session)  # type: ignore[arg-type]
+    assert res.is_active is False and key_session.committed
+    assert kh not in cache._keys.l1  # 本地 L1 已淘汰
+    assert stub.published == []  # 跳过冗余的 Redis 墓碑广播
+    assert f"auth:apikey:{kh}" in stub.kv  # 保留 L2 中拦截废 Key 的负向事实缓存
+
+    # 验证 recharge_tenant 通过 resolve_redis_client 兼容 dependency_overrides[get_redis] 协议桩
+    incr_calls: list[tuple[str, Any]] = []
+
+    class _RechargeStub:
+        async def evalsha(self, _sha: str, _numkeys: int, *keys_and_args: Any) -> int:
+            incr_calls.append((str(keys_and_args[0]), keys_and_args[1]))
+            return 1500
+
+        async def script_load(self, _script: str) -> str:
+            return "0" * 40
+
+    app.state.redis = None
+    app.dependency_overrides[get_redis] = lambda: _RechargeStub()
+
+    async def fake_recharge(
+        self: LedgerRepository, *, tenant_id: int, amount_micros: int, idempotency_key: str
+    ) -> RechargeResult:
+        return RechargeResult(
+            ledger_id=1,
+            tenant_id=tenant_id,
+            request_id=f"recharge:{tenant_id}:{idempotency_key}",
+            amount_micros=amount_micros,
+            balance_after_micros=1500,
+            created_at=datetime.now(UTC),
+            replayed=False,
+        )
+
+    orig_recharge = LedgerRepository.recharge
+    LedgerRepository.recharge = fake_recharge  # type: ignore[method-assign]
+    try:
+        out = await recharge_tenant(
+            2,
+            RechargeRequest(amount_micros=500),
+            "idem-1",
+            object(),  # type: ignore[arg-type]
+            req,
+            Response(),
+        )
+        assert out.balance_after_micros == 1500
+        assert incr_calls == [("quota:balance:2", 500)]
+    finally:
+        LedgerRepository.recharge = orig_recharge  # type: ignore[method-assign]

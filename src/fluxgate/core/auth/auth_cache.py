@@ -351,6 +351,8 @@ class AuthCache:
         self._backoff = redis_retry_backoff_seconds
         self._rng = rng
         self._redis_down_until = 0.0
+        self._degraded = False
+        self._probing = False
         self._last_degraded_warning = float("-inf")
         self._inval_seq = 0
         self._clear_seq = 0
@@ -394,6 +396,8 @@ class AuthCache:
     def redis(self, client: Any | None) -> None:
         self._redis = client
         self._redis_down_until = 0.0
+        self._degraded = False
+        self._probing = False
 
     # -- L1 失效钩子（供 Pub/Sub 监听器与管理端本进程同步失效调用；同步、单循环） ------
 
@@ -483,9 +487,9 @@ class AuthCache:
         lock_key = f"{space.lock_prefix}{ident}"
         owner = uuid.uuid4().hex
         ttl_ms = self._settings.auth_fill_lock_ttl_seconds * 1000
-        deadline = time.monotonic() + self._lock_wait_seconds
+        deadline = self._timer() + self._lock_wait_seconds
         acquired = await self._try_lock(redis, lock_key, owner, ttl_ms)
-        while acquired is False and time.monotonic() < deadline:
+        while acquired is False and self._timer() < deadline:
             await asyncio.sleep(self._poll_interval)
             l2 = await self._l2_get(space, ident)
             if l2 is _DEGRADED:
@@ -546,17 +550,38 @@ class AuthCache:
             return
         space.l1[ident] = value
 
-    # -- Redis 访问（全部降级安全） ---------------------------------------------------
+    # -- Redis 访问（全部降级安全，带半开单协程探测门闩） -----------------------------
 
     def _usable_redis(self) -> Any | None:
-        if self._redis is None or self._timer() < self._redis_down_until:
+        if self._redis is None:
+            return None
+        if self._degraded and (self._probing or self._timer() < self._redis_down_until):
             return None
         return self._redis
+
+    def _begin_redis_op(self) -> tuple[Any | None, bool]:
+        """获取可用 Redis 客户端；退避到期恢复时仅放行单协程探测（``is_probe=True``）。"""
+        if self._redis is None:
+            return None, False
+        if not self._degraded:
+            return self._redis, False
+        if self._probing or self._timer() < self._redis_down_until:
+            return None, False
+        self._probing = True
+        return self._redis, True
+
+    def _end_redis_ok(self, is_probe: bool) -> None:
+        if is_probe or self._degraded:
+            self._degraded = False
+            self._redis_down_until = 0.0
+            self._probing = False
 
     def _mark_degraded(self, operation: str, exc: BaseException) -> None:
         self.stats.redis_degraded += 1
         now = self._timer()
+        self._degraded = True
         self._redis_down_until = now + self._backoff
+        self._probing = False
         if now - self._last_degraded_warning >= _DEGRADED_WARN_INTERVAL_SECONDS:
             self._last_degraded_warning = now
             logger.warning(
@@ -568,7 +593,7 @@ class AuthCache:
             )
 
     async def _redis_time_ms(self) -> int | None:
-        redis = self._usable_redis()
+        redis, is_probe = self._begin_redis_op()
         if redis is None:
             return None
         try:
@@ -576,11 +601,16 @@ class AuthCache:
         except Exception as exc:
             self._mark_degraded("time", exc)
             return None
+        except BaseException:
+            if is_probe:
+                self._probing = False
+            raise
+        self._end_redis_ok(is_probe)
         return int(seconds) * 1000 + int(microseconds) // 1000
 
     async def _l2_get[T](self, space: _Space[T], ident: str) -> Any:
         """返回 ``_MISS`` / ``_DEGRADED`` / ``None``（哨兵）/ 事实对象。"""
-        redis = self._usable_redis()
+        redis, is_probe = self._begin_redis_op()
         if redis is None:
             return _DEGRADED
         try:
@@ -588,6 +618,11 @@ class AuthCache:
         except Exception as exc:
             self._mark_degraded("get", exc)
             return _DEGRADED
+        except BaseException:
+            if is_probe:
+                self._probing = False
+            raise
+        self._end_redis_ok(is_probe)
         if raw is None:
             return _MISS
         if isinstance(raw, bytes):
@@ -605,8 +640,10 @@ class AuthCache:
         self, space: _Space[T], ident: str, value: T | None, t0: int | None
     ) -> bool | None:
         """经 ``auth_cache_fill.lua`` 写 L2：True=写入，False=被墓碑拒绝，None=未写。"""
-        redis = self._usable_redis()
-        if redis is None or t0 is None:
+        if t0 is None:
+            return None
+        redis, is_probe = self._begin_redis_op()
+        if redis is None:
             return None
         if value is None:
             payload = NULL_SENTINEL
@@ -625,6 +662,11 @@ class AuthCache:
         except Exception as exc:
             self._mark_degraded("fill", exc)
             return None
+        except BaseException:
+            if is_probe:
+                self._probing = False
+            raise
+        self._end_redis_ok(is_probe)
         if int(result) == 1:
             self.stats.fill_ok += 1
             return True
@@ -632,15 +674,24 @@ class AuthCache:
         return False
 
     async def _try_lock(self, redis: Any, key: str, owner: str, ttl_ms: int) -> bool | None:
+        _, is_probe = self._begin_redis_op()
+        if self._degraded and not is_probe:
+            return None
         try:
-            return await acquire_lock(redis, key, owner, ttl_ms)
+            acquired = await acquire_lock(redis, key, owner, ttl_ms)
         except Exception as exc:
             self._mark_degraded("lock", exc)
             return None
+        except BaseException:
+            if is_probe:
+                self._probing = False
+            raise
+        self._end_redis_ok(is_probe)
+        return acquired
 
     async def _unlock(self, redis: Any, key: str, owner: str) -> None:
-        if self._usable_redis() is None:
-            return  # Redis 已处于降级退避期，避免在 finally 中二次阻塞等待连接超时；锁靠 PX 自愈
+        if self._redis is None or self._degraded:
+            return  # Redis 已处于降级态，避免在 finally 中二次阻塞或占用半开探测名额；锁靠 PX 自愈
         try:
             await release_lock(get_lua_registry(redis), key, owner)
         except Exception as exc:  # 释放失败无碍：锁带 TTL 会自行过期

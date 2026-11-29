@@ -14,20 +14,27 @@ from redis.asyncio import BlockingConnectionPool, ConnectionPool, Redis
 from fluxgate.config import Settings, get_settings
 
 _redis_client: Redis | None = None
+POOL_WAIT_TIMEOUT_CAP_SECONDS = 1.0
 
 
-def create_redis_pool(settings: Settings | None = None) -> ConnectionPool:
+def create_redis_pool(
+    settings: Settings | None = None,
+    *,
+    max_connections: int | None = None,
+) -> ConnectionPool:
     """根据配置创建启用 UTF-8 字符串自动解码（decode_responses=True）的 Redis 连接池。
 
-    使用 ``BlockingConnectionPool``（``ConnectionPool`` 子类）：连接池满时协程排队等待归还连接
-    （至多 ``redis_socket_timeout`` 秒），避免突发高并发（如 > ``redis_max_connections`` 并发请求）
-    立刻抛出 ``MaxConnectionsError`` 而误触发限流 ``fail-open`` 旁路或无谓的 503。
+    使用 ``BlockingConnectionPool``（``ConnectionPool`` 子类）：连接池满时协程短暂排队等待归还连接
+    （池等待上限收敛为 ``min(redis_socket_timeout, 1.0)`` 秒），既避免正常突发高并发立刻抛
+    ``MaxConnectionsError``，又防止黑洞/挂起故障下排队雪崩叠加双倍超时。
     """
     cfg = settings if settings is not None else get_settings()
+    effective_max = max_connections if max_connections is not None else cfg.redis_max_connections
+    pool_timeout = min(cfg.redis_socket_timeout, POOL_WAIT_TIMEOUT_CAP_SECONDS)
     return BlockingConnectionPool.from_url(
         cfg.redis_url,
-        max_connections=cfg.redis_max_connections,
-        timeout=cfg.redis_socket_timeout,
+        max_connections=effective_max,
+        timeout=pool_timeout,
         socket_timeout=cfg.redis_socket_timeout,
         socket_connect_timeout=cfg.redis_socket_connect_timeout,
         decode_responses=True,
@@ -38,9 +45,12 @@ def create_redis_client(
     settings: Settings | None = None,
     *,
     pool: ConnectionPool | None = None,
+    max_connections: int | None = None,
 ) -> Redis:
     """创建绑定异步连接池的 Redis 客户端实例。"""
-    conn_pool = pool if pool is not None else create_redis_pool(settings)
+    conn_pool = (
+        pool if pool is not None else create_redis_pool(settings, max_connections=max_connections)
+    )
     return Redis(connection_pool=conn_pool)
 
 

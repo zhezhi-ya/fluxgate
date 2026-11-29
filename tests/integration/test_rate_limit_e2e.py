@@ -24,6 +24,7 @@ import subprocess
 import sys
 import time
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
@@ -465,6 +466,148 @@ async def test_gateway_redis_failure_respects_rate_limit_fail_open(
         assert r_503.status_code == 503
         assert r_503.json()["error"]["code"] == "service_unavailable"
         assert len(gw_closed.upstream.requests) == 0
+
+
+@asynccontextmanager
+async def _blackhole_tcp_server() -> AsyncIterator[int]:
+    """真实 TCP 黑洞服务端：完成三次握手 accept 连接后挂起不回任何字节，直至退出时统一关闭。"""
+    hold = asyncio.Event()
+    writers: list[asyncio.StreamWriter] = []
+
+    async def _on_connect(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        writers.append(writer)
+        try:
+            await hold.wait()
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(_on_connect, "127.0.0.1", 0)
+    port = int(server.sockets[0].getsockname()[1])
+    try:
+        yield port
+    finally:
+        hold.set()
+        server.close()
+        await server.wait_closed()
+        for writer in writers:
+            writer.close()
+
+
+async def test_blackhole_redis_concurrent_requests_fast_fail_open_and_degrade_auth(
+    monkeypatch: pytest.MonkeyPatch, _schema: None
+) -> None:
+    """TCP 黑洞 Redis 下：首请求触发断路后，数十并发（含冷 Key 直查 MySQL）毫秒级放行不卡池。"""
+    async with _blackhole_tcp_server() as bh_port:
+        async with run_gateway(
+            monkeypatch,
+            env={
+                "REDIS_URL": f"redis://127.0.0.1:{bh_port}/0",
+                "REDIS_MAX_CONNECTIONS": "5",
+                "REDIS_SOCKET_CONNECT_TIMEOUT": "0.2",
+                "REDIS_SOCKET_TIMEOUT": "0.2",
+                "RATE_LIMIT_FAIL_OPEN": "true",
+            },
+        ) as gw:
+            tenant_id = await seed_tenant(gw.settings, concurrency_limit=100)
+            keys = [
+                await seed_api_key(gw.settings, tenant_id, rpm_limit=500, tpm_limit=500_000)
+                for _ in range(10)
+            ]
+            await seed_channel(
+                gw.settings,
+                base_url=gw.upstream.base_url,
+                api_key=CHANNEL_SECRET,
+                timeout_ms=5000,
+            )
+            gw.upstream.behavior = Behavior(body=_ok_json_body())
+
+            # 1. 首请求触发 AuthCache（0.2s）与 Limiter（0.2s）进入 1.0s 短退避窗口（剩余约 0.8s）
+            trigger = await gw.client.post(
+                "/v1/chat/completions",
+                json=chat_body(max_tokens=16),
+                headers={"Authorization": f"Bearer {keys[0].raw}"},
+            )
+            assert trigger.status_code == 200
+            degraded_after_trigger = gw.app.state.auth_cache.stats.redis_degraded
+            assert degraded_after_trigger >= 1
+
+            # 2. 退避期内发起 40 个并发请求（覆盖 keys[1..9] 冷 Key 直查 MySQL + fail_open）：
+            #    若无断路退避，max_connections=5 且 socket_timeout=0.2s 下 80 次调用至少阻塞 >3.2s；
+            #    断路生效时零 Redis 调用（redis_degraded 不增），整批毫秒级全部返回 200。
+            t0 = time.monotonic()
+            burst_resps = await asyncio.gather(
+                *(
+                    gw.client.post(
+                        "/v1/chat/completions",
+                        json=chat_body(max_tokens=16),
+                        headers={"Authorization": f"Bearer {keys[i % len(keys)].raw}"},
+                    )
+                    for i in range(40)
+                )
+            )
+            burst_elapsed = time.monotonic() - t0
+            assert [r.status_code for r in burst_resps] == [200] * 40
+            assert gw.app.state.auth_cache.stats.redis_degraded == degraded_after_trigger
+            assert burst_elapsed < 0.75, f"expected fast bypass <0.75s, took {burst_elapsed:.3f}s"
+
+            # 3. 等待 1.05s 让退避到期进入半开态，再并发打 30 个全新/预热混合请求：
+            #    单协程探测门闩仅放行 1 个协程探测（redis_degraded +1），其余请求快速返回！
+            extra_cold_keys = [
+                await seed_api_key(gw.settings, tenant_id, rpm_limit=500, tpm_limit=500_000)
+                for _ in range(5)
+            ]
+            await asyncio.sleep(1.05)
+
+            def _pick_key(idx: int) -> str:
+                chosen = extra_cold_keys[idx] if idx < 5 else keys[idx % len(keys)]
+                return chosen.raw
+
+            t1 = time.monotonic()
+            half_open_resps = await asyncio.gather(
+                *(
+                    gw.client.post(
+                        "/v1/chat/completions",
+                        json=chat_body(max_tokens=16),
+                        headers={"Authorization": f"Bearer {_pick_key(i)}"},
+                    )
+                    for i in range(30)
+                )
+            )
+            half_open_elapsed = time.monotonic() - t1
+            assert [r.status_code for r in half_open_resps] == [200] * 30
+            assert gw.app.state.auth_cache.stats.redis_degraded == degraded_after_trigger + 1
+            assert half_open_elapsed < 0.9, (
+                f"expected single-probe <0.9s, took {half_open_elapsed:.3f}s"
+            )
+
+
+async def test_multi_choice_n_scales_estimated_output_tokens_for_too_large_and_refund(
+    gateway: Gateway, redis_inspector: Redis
+) -> None:
+    headers, tenant_id, key = await _seed(gateway, rpm_limit=100, tpm_limit=500)
+    gateway.upstream.behavior = Behavior(body=_ok_json_body(prompt_tokens=10, completion_tokens=20))
+
+    # 1. max_tokens=100 但 n=8 -> 预估输出 800 > tpm_limit(500) -> 429 request_too_large（无 Retry）
+    too_large = await gateway.client.post(
+        "/v1/chat/completions",
+        json=chat_body(max_tokens=100, n=8),
+        headers=headers,
+    )
+    assert too_large.status_code == 429
+    assert "retry-after" not in too_large.headers
+    assert too_large.json()["error"]["code"] == "request_too_large"
+    assert len(gateway.upstream.requests) == 0
+
+    # 2. max_tokens=100 且 n=4 -> 预估 prompt + 400 <= 500 通过，完成后按实际 30 Token 精确回补差额
+    ok = await gateway.client.post(
+        "/v1/chat/completions",
+        json=chat_body(max_tokens=100, n=4),
+        headers=headers,
+    )
+    assert ok.status_code == 200
+    await _wait_conc_zero(redis_inspector, tenant_id)
+    tokens_left = float(await redis_inspector.hget(f"rl:tpm:{key.key_id}", "tokens") or 0)
+    assert 465.0 <= tokens_left <= 475.0
 
 
 # ------------------------------------------------------------------- 长流续租保活 + 强杀自愈
