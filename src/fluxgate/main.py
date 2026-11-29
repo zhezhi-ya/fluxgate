@@ -3,8 +3,10 @@
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import FastAPI
+from redis.asyncio import Redis
 
 from fluxgate.api.admin import router as admin_router
 from fluxgate.api.middlewares import (
@@ -17,12 +19,14 @@ from fluxgate.api.middlewares.admin_audit import AdminAuditMiddleware
 from fluxgate.api.ops import router as ops_router
 from fluxgate.api.v1 import router as v1_router
 from fluxgate.config import get_settings
+from fluxgate.core.auth.auth_cache import AuthCache
+from fluxgate.core.auth.invalidation_listener import InvalidationListener
 from fluxgate.core.auth.key_authenticator import KeyAuthenticator
 from fluxgate.core.proxy.safe_network import create_upstream_client
 from fluxgate.core.proxy.stream_proxy import DEFAULT_DRAIN_TIMEOUT_S, drain_background_tasks
 from fluxgate.logging import setup_logging
 from fluxgate.storage.mysql.session import close_mysql, init_mysql
-from fluxgate.storage.redis.client import close_redis, init_redis
+from fluxgate.storage.redis.client import close_redis, create_redis_client, init_redis
 
 logger = logging.getLogger(__name__)
 
@@ -40,13 +44,31 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     application.state.mysql_sessionmaker = mysql_sessionmaker
     application.state.redis = redis_client
     application.state.upstream_client = upstream_client
-    # 进程级单例：M3 的 L1 缓存/Singleflight/失效监听挂在它上面，不能每请求新建
-    application.state.key_authenticator = KeyAuthenticator(mysql_sessionmaker)
+    # 进程级单例：L1 缓存/Singleflight 在 AuthCache 里，不能每请求新建
+    auth_cache = AuthCache(settings, redis_client)
+    application.state.auth_cache = auth_cache
+    application.state.key_authenticator = KeyAuthenticator(mysql_sessionmaker, auth_cache)
+    # 真实 Redis 下监听任务独占一个客户端/连接池（长期占用一条订阅连接，不挤占业务池）；
+    # 单测注入桩对象时直接复用该桩，不在无网络单测中创建真实连接池。
+    if isinstance(redis_client, Redis):
+        listener_redis: Any = create_redis_client(settings)
+        close_listener_redis = True
+    else:
+        listener_redis = redis_client
+        close_listener_redis = False
+    invalidation_listener = InvalidationListener(
+        listener_redis, auth_cache, close_client_on_stop=close_listener_redis
+    )
+    application.state.invalidation_listener = invalidation_listener
+    if hasattr(listener_redis, "pubsub"):
+        invalidation_listener.start()
 
     try:
         yield
     finally:
-        # 先排空在途收尾任务（关闭上游 + 记录结果/结算回调），再关闭它们依赖的连接池
+        # 先取消 Pub/Sub 监听任务并清理在途回源，随后排空流式收尾任务，最后关闭底层连接池
+        await invalidation_listener.stop()
+        await auth_cache.aclose()
         await drain_background_tasks(DEFAULT_DRAIN_TIMEOUT_S)
         await upstream_client.aclose()
         await close_redis(redis_client)

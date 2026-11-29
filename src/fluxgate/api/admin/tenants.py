@@ -1,4 +1,4 @@
-"""租户管理与充值接口（对应 DEV_SPEC 6.6.1；路径不含 /admin 前缀，由聚合器统一添加）。"""
+"""租户管理与充值接口（对应 DEV_SPEC 6.6.1、6.9.1；路径不含 /admin 前缀，由聚合器统一添加）。"""
 
 import logging
 from typing import Annotated
@@ -7,6 +7,7 @@ from fastapi import APIRouter, Header, Path, Query, Request, Response
 from redis.asyncio import Redis
 
 from fluxgate.api.admin.auth import AdminAPIRoute
+from fluxgate.api.admin.cache_invalidation import best_effort_invalidate_tenant
 from fluxgate.api.admin.schemas.tenants import (
     IDEMPOTENCY_KEY_PATTERN,
     MAX_IDEMPOTENCY_KEY_LEN,
@@ -119,6 +120,7 @@ async def update_tenant(
     tenant_id: TenantIdPath,
     body: TenantUpdate,
     session: DbSessionDep,
+    request: Request,
 ) -> TenantOut:
     repo = TenantRepository(session)
     updated = await repo.update_with_version(
@@ -140,6 +142,8 @@ async def update_tenant(
     await session.commit()
     if tenant is None:  # pragma: no cover - 行刚被本事务更新，不可能消失
         raise NotFoundError(f"Tenant {tenant_id} not found", param="tenant_id")
+    # 已 commit（连接已归还）：此时再失效租户缓存（status/concurrency_limit/name）；失败仅告警
+    await best_effort_invalidate_tenant(request, tenant_id=tenant_id)
     return TenantOut.model_validate(tenant)
 
 

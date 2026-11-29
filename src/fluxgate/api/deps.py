@@ -20,6 +20,8 @@ from fastapi import Depends, Path, Query, Request
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from fluxgate.config import get_settings
+from fluxgate.core.auth.auth_cache import AuthCache
 from fluxgate.core.auth.key_authenticator import AuthContext, KeyAuthenticator, parse_bearer_token
 from fluxgate.errors import ServiceUnavailableError
 from fluxgate.storage.mysql.session import get_sessionmaker
@@ -85,7 +87,11 @@ def get_key_authenticator(
     state = request.app.state
     authenticator: object = getattr(state, "key_authenticator", None)
     if not isinstance(authenticator, KeyAuthenticator):
-        authenticator = KeyAuthenticator(session_factory)
+        auth_cache: object = getattr(state, "auth_cache", None)
+        if not isinstance(auth_cache, AuthCache):
+            auth_cache = AuthCache(get_settings(), getattr(state, "redis", None))
+            state.auth_cache = auth_cache
+        authenticator = KeyAuthenticator(session_factory, auth_cache)
         state.key_authenticator = authenticator
     return authenticator
 

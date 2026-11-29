@@ -1,10 +1,13 @@
-"""控制面 API Key 管理子路由（对应 DEV_SPEC 第 6.1、6.6.1、7.2 章）。
+"""控制面 API Key 管理子路由（对应 DEV_SPEC 第 6.1、6.6.1、6.9.1、7.2 章）。
 
 路由前缀与鉴权说明：
 - 本模块自身**不带** ``/admin`` 前缀，亦不直接挂载 ``require_admin``；
   由 ``fluxgate.api.admin`` 聚合器统一附加 ``prefix="/admin"`` 与管理员鉴权依赖。
 
-L1/L2 缓存失效协议（供 M3 ``core/auth/key_authenticator.py`` 订阅端对齐）：
+L1/L2 缓存失效协议（M3：``core/auth/auth_cache.py`` + ``invalidation_listener.py``）：
+0. 失效由 ``auth_invalidate.lua`` 在**一次原子调用**内完成：DEL 缓存 Key + SET 墓碑
+   ``auth:inval:{key_hash}`` + PUBLISH（见 ``api/admin/cache_invalidation.py``）；顺序固定为
+   “先提交 MySQL，再失效 Redis”，Redis 失败仅告警。
 1. L2 Redis Key：``auth:apikey:{key_hash}``（64 位小写 SHA-256 hex）。
 2. Pub/Sub 频道：``channel:cache_invalidate``。
 3. Pub/Sub 消息载荷格式：紧凑 UTF-8 JSON 字符串
@@ -13,14 +16,13 @@ L1/L2 缓存失效协议（供 M3 ``core/auth/key_authenticator.py`` 订阅端�
    对应键；若 Pub/Sub 偶发丢消息，L1 的 5s TTL 保证吊销最坏 5s 内全实例生效。
 """
 
-import inspect
-import json
 import logging
-from typing import Annotated, Any
+from typing import Annotated
 
 from fastapi import APIRouter, Query, Request, status
 
 from fluxgate.api.admin.auth import AdminAPIRoute
+from fluxgate.api.admin.cache_invalidation import best_effort_invalidate_api_key
 from fluxgate.api.admin.schemas.api_keys import (
     ApiKeyCreatedResponse,
     ApiKeyCreateRequest,
@@ -28,7 +30,12 @@ from fluxgate.api.admin.schemas.api_keys import (
     ApiKeyResponse,
     ApiKeyUpdateRequest,
 )
-from fluxgate.api.deps import CursorQuery, DbSessionDep, PositiveBigIntPath, get_redis
+from fluxgate.api.deps import CursorQuery, DbSessionDep, PositiveBigIntPath
+from fluxgate.core.auth.auth_cache import (
+    AUTH_APIKEY_CACHE_KEY_PREFIX,
+    CACHE_INVALIDATE_CHANNEL,
+    build_api_key_invalidation_payload,
+)
 from fluxgate.core.auth.key_hasher import generate_api_key
 from fluxgate.errors import NotFoundError
 from fluxgate.storage.mysql.repositories.api_keys import ApiKeyRepository
@@ -36,8 +43,6 @@ from fluxgate.storage.mysql.repositories.base import DEFAULT_PAGE_LIMIT, MAX_PAG
 
 logger = logging.getLogger(__name__)
 
-AUTH_APIKEY_CACHE_KEY_PREFIX = "auth:apikey:"
-CACHE_INVALIDATE_CHANNEL = "channel:cache_invalidate"
 
 router = APIRouter(tags=["admin-api-keys"], route_class=AdminAPIRoute)
 
@@ -52,77 +57,7 @@ def build_apikey_invalidate_message(key_hash: str) -> str:
 
     固定格式：``{"type":"api_key","key_hash":"<64位小写hex>"}``。
     """
-    return json.dumps(
-        {"type": "api_key", "key_hash": key_hash},
-        separators=(",", ":"),
-    )
-
-
-async def _resolve_redis_client(request: Request) -> Any | None:
-    """尝试获取 Redis 客户端（兼容 dependency_overrides 与 app.state.redis，不抛 503）。"""
-    override = request.app.dependency_overrides.get(get_redis)
-    if override is not None:
-        sig = inspect.signature(override)
-        result = override(request) if len(sig.parameters) >= 1 else override()
-        if inspect.isawaitable(result):
-            return await result
-        return result
-    return getattr(request.app.state, "redis", None)
-
-
-async def _best_effort_invalidate_apikey_cache(
-    request: Request,
-    *,
-    api_key_id: int,
-    key_hash: str,
-    warn_if_unconfigured: bool,
-) -> None:
-    """尽力而为删除 Redis ``auth:apikey:{key_hash}`` 并广播 ``channel:cache_invalidate``。
-
-    遵循 Cache-Aside 先更库、后删缓存、再广播清 L1 顺序；Redis 异常仅记录告警，绝不影响主流程。
-    """
-    try:
-        redis_client = await _resolve_redis_client(request)
-    except Exception:
-        logger.warning(
-            "Failed to resolve Redis client for API key cache invalidation: key_id=%s",
-            api_key_id,
-            exc_info=True,
-        )
-        return
-
-    if redis_client is None:
-        if warn_if_unconfigured:
-            logger.warning(
-                "Redis client is not configured; skipping API key cache invalidation: key_id=%s",
-                api_key_id,
-            )
-        return
-
-    cache_key = build_apikey_cache_key(key_hash)
-    message = build_apikey_invalidate_message(key_hash)
-
-    try:
-        delete_call = redis_client.delete(cache_key)
-        if inspect.isawaitable(delete_call):
-            await delete_call
-    except Exception:
-        logger.warning(
-            "Failed to delete Redis auth cache key during API key invalidation: key_id=%s",
-            api_key_id,
-            exc_info=True,
-        )
-
-    try:
-        publish_call = redis_client.publish(CACHE_INVALIDATE_CHANNEL, message)
-        if inspect.isawaitable(publish_call):
-            await publish_call
-    except Exception:
-        logger.warning(
-            "Failed to publish API key invalidation message to Redis Pub/Sub: key_id=%s",
-            api_key_id,
-            exc_info=True,
-        )
+    return build_api_key_invalidation_payload(key_hash)
 
 
 @router.post(
@@ -205,11 +140,10 @@ async def update_api_key(
     # commit 后连接已归还连接池且不再 refresh：下面的 Redis 网络 I/O 不占用任何 MySQL 连接
     await session.commit()
 
-    await _best_effort_invalidate_apikey_cache(
+    await best_effort_invalidate_api_key(
         request,
         api_key_id=api_key.id,
         key_hash=api_key.key_hash,
-        warn_if_unconfigured=False,
     )
     return ApiKeyResponse.from_orm_model(api_key)
 
@@ -234,11 +168,10 @@ async def revoke_api_key(
     # commit 后连接已归还连接池且不再 refresh：下面的 Redis 网络 I/O 不占用任何 MySQL 连接
     await session.commit()
 
-    await _best_effort_invalidate_apikey_cache(
+    await best_effort_invalidate_api_key(
         request,
         api_key_id=api_key.id,
         key_hash=api_key.key_hash,
-        warn_if_unconfigured=True,
     )
     return ApiKeyResponse.from_orm_model(api_key)
 

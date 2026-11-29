@@ -16,7 +16,7 @@ pytestmark = pytest.mark.integration
 
 
 class _BlockingRedis:
-    """delete 阻塞直到被放行，用来在“Redis I/O 进行中”观察 MySQL 连接池。"""
+    """evalsha（auth_invalidate.lua）阻塞直到被放行，用来在“Redis I/O 进行中”观察 MySQL 连接池。"""
 
     def __init__(self, *, fail_after_release: bool = False) -> None:
         self.entered = asyncio.Event()
@@ -24,17 +24,13 @@ class _BlockingRedis:
         self.fail_after_release = fail_after_release
         self.calls: list[str] = []
 
-    async def delete(self, *_args: Any, **_kwargs: Any) -> int:
-        self.calls.append("delete")
+    async def evalsha(self, *_args: Any, **_kwargs: Any) -> int:
+        self.calls.append("evalsha")
         self.entered.set()
         await self.release.wait()
         if self.fail_after_release:
             raise ConnectionError("simulated redis failure")
         return 1
-
-    async def publish(self, *_args: Any, **_kwargs: Any) -> int:
-        self.calls.append("publish")
-        return 0
 
 
 async def _issue_key(admin: httpx.AsyncClient, tenant_id: int) -> int:

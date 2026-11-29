@@ -283,11 +283,12 @@ async def test_api_key_revoke_succeeds_200_when_redis_raises(
     raw_key = create_resp.json()["key"]
 
     class _FailingRedis:
-        async def delete(self, *_args: object, **_kwargs: object) -> int:
-            raise ConnectionError("Simulated Redis cluster connection refused on DELETE")
+        # M3：失效统一走 auth_invalidate.lua（EVALSHA），不再单独 DELETE / PUBLISH
+        async def evalsha(self, *_args: object, **_kwargs: object) -> int:
+            raise ConnectionError("Simulated Redis cluster connection refused on EVALSHA")
 
-        async def publish(self, *_args: object, **_kwargs: object) -> int:
-            raise TimeoutError("Simulated Redis timeout on PUBLISH")
+        async def script_load(self, *_args: object, **_kwargs: object) -> str:
+            raise TimeoutError("Simulated Redis timeout on SCRIPT LOAD")
 
     app.state.redis = _FailingRedis()
     caplog.set_level(logging.WARNING)
@@ -304,8 +305,7 @@ async def test_api_key_revoke_succeeds_200_when_redis_raises(
         )
         assert bool(db_active) is False
 
-    assert "Failed to delete Redis auth cache key" in caplog.text
-    assert "Failed to publish API key invalidation message" in caplog.text
+    assert "cache invalidation failed" in caplog.text
     assert raw_key not in caplog.text
 
 
