@@ -23,7 +23,13 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import DataError, DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from fluxgate.storage.mysql.models import LedgerChangeType, QuotaLedger, Tenant, utcnow
+from fluxgate.storage.mysql.models import (
+    LedgerChangeType,
+    QuotaLedger,
+    Tenant,
+    TenantStatus,
+    utcnow,
+)
 
 MYSQL_BIGINT_MAX = (1 << 63) - 1
 MYSQL_BIGINT_MIN = -(1 << 63)
@@ -286,22 +292,60 @@ class BillingSinkRepository:
         finally:
             await self._safe_rollback()
 
+    async def list_active_funded_tenant_ids(self) -> set[int]:
+        """查询 MySQL 中处于启用状态且存在正余额或历史充值记录的活跃租户 ID 集合。"""
+        await self._safe_rollback()
+        try:
+            rows = (
+                await self.session.scalars(
+                    select(Tenant.id).where(
+                        Tenant.status == TenantStatus.ACTIVE.value,
+                        (Tenant.balance_micros > 0) | (Tenant.total_recharged_micros > 0),
+                    )
+                )
+            ).all()
+            return {int(tid) for tid in rows if int(tid) > 0}
+        finally:
+            await self._safe_rollback()
+
     async def fetch_tenants_reconcile_snapshots(
         self,
         tenant_ids: Collection[int],
         stream_request_ids: Collection[str] = (),
+        *,
+        include_recharge_watermarks: bool = True,
+        discover_funded_active_tenants: bool = False,
     ) -> dict[int, TenantReconcileSnapshot]:
-        """在单次 ``REPEATABLE READ`` 只读事务中批量读取多租户对账快照，结束立即 ``rollback()``。"""
+        """在单次 ``REPEATABLE READ`` 只读事务中批量读取多租户对账快照，结束立即 ``rollback()``。
+
+        - ``include_recharge_watermarks=False`` 时免去 ``MAX(id)`` 充值水位聚合查询，
+          供 ``Reconciler`` 阶段 2 对健康租户快速初筛；仅漂移租户再单独读取精确水位。
+        - ``discover_funded_active_tenants=True`` 时在同一快照内一并发现 MySQL 有正余额或
+          充值历史的活跃租户（即使其 Redis 余额键已被驱逐且无在途/未裁剪 Stream）。
+        """
         unique_tids = [tid for tid in dict.fromkeys(tenant_ids) if tid > 0]
-        if not unique_tids:
+        if not unique_tids and not discover_funded_active_tenants:
             return {}
 
         await self._safe_rollback()
         await self.session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
         try:
             balances: dict[int, int] = {}
-            for idx in range(0, len(unique_tids), _IN_QUERY_CHUNK_SIZE):
-                chunk = unique_tids[idx : idx + _IN_QUERY_CHUNK_SIZE]
+            if discover_funded_active_tenants:
+                funded_rows = (
+                    await self.session.execute(
+                        select(Tenant.id, Tenant.balance_micros).where(
+                            Tenant.status == TenantStatus.ACTIVE.value,
+                            (Tenant.balance_micros > 0) | (Tenant.total_recharged_micros > 0),
+                        )
+                    )
+                ).all()
+                for tid, bal in funded_rows:
+                    balances[int(tid)] = int(bal)
+
+            missing_tids = [tid for tid in unique_tids if tid not in balances]
+            for idx in range(0, len(missing_tids), _IN_QUERY_CHUNK_SIZE):
+                chunk = missing_tids[idx : idx + _IN_QUERY_CHUNK_SIZE]
                 tenant_rows = (
                     await self.session.execute(
                         select(Tenant.id, Tenant.balance_micros).where(Tenant.id.in_(chunk))
@@ -313,25 +357,26 @@ class BillingSinkRepository:
             if not balances:
                 return {}
 
-            existing_tids = list(balances.keys())
             recharge_watermarks: dict[int, int] = {}
-            for idx in range(0, len(existing_tids), _IN_QUERY_CHUNK_SIZE):
-                chunk = existing_tids[idx : idx + _IN_QUERY_CHUNK_SIZE]
-                wm_rows = (
-                    await self.session.execute(
-                        select(
-                            QuotaLedger.tenant_id,
-                            func.coalesce(func.max(QuotaLedger.id), 0),
+            if include_recharge_watermarks:
+                existing_tids = list(balances.keys())
+                for idx in range(0, len(existing_tids), _IN_QUERY_CHUNK_SIZE):
+                    chunk = existing_tids[idx : idx + _IN_QUERY_CHUNK_SIZE]
+                    wm_rows = (
+                        await self.session.execute(
+                            select(
+                                QuotaLedger.tenant_id,
+                                func.coalesce(func.max(QuotaLedger.id), 0),
+                            )
+                            .where(
+                                QuotaLedger.tenant_id.in_(chunk),
+                                QuotaLedger.change_type == LedgerChangeType.RECHARGE.value,
+                            )
+                            .group_by(QuotaLedger.tenant_id)
                         )
-                        .where(
-                            QuotaLedger.tenant_id.in_(chunk),
-                            QuotaLedger.change_type == LedgerChangeType.RECHARGE.value,
-                        )
-                        .group_by(QuotaLedger.tenant_id)
-                    )
-                ).all()
-                for tid, max_id in wm_rows:
-                    recharge_watermarks[int(tid)] = int(max_id or 0)
+                    ).all()
+                    for tid, max_id in wm_rows:
+                        recharge_watermarks[int(tid)] = int(max_id or 0)
 
             persisted = await self._query_persisted_request_ids(stream_request_ids)
             return {

@@ -509,3 +509,79 @@ async def test_workers_module_subprocess_startup_and_graceful_shutdown(
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+
+
+async def test_reconciler_discovers_evicted_mysql_funded_tenant_when_redis_is_completely_empty(
+    m4_reconcile_env: tuple[Settings, AsyncEngine, async_sessionmaker[AsyncSession], Redis],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归【一般-2】：已充值活跃租户的余额键被删除且无在途请求与未裁剪 Stream 时，
+    Reconciler.run_once() 能从 MySQL 主动发现并恢复余额键与充值水位，
+    同时不会把从未充值的零余额空租户刷入 Redis。
+    """
+    settings, _engine, session_factory, redis_client = m4_reconcile_env
+
+    async with session_factory() as session:
+        funded_tenant = await TenantRepository(session).create(name="m4-evicted-funded")
+        healthy_tenant = await TenantRepository(session).create(name="m4-healthy-untouched")
+        empty_tenant = await TenantRepository(session).create(name="m4-never-funded")
+        await session.commit()
+        funded_tid, healthy_tid, empty_tid = funded_tenant.id, healthy_tenant.id, empty_tenant.id
+
+    async with session_factory() as session:
+        ledgers = LedgerRepository(session)
+        r1 = await ledgers.recharge(
+            tenant_id=funded_tid,
+            amount_micros=60_000,
+            idempotency_key="evict-r1",
+        )
+        r2 = await ledgers.recharge(
+            tenant_id=funded_tid,
+            amount_micros=35_000,
+            idempotency_key="evict-r2",
+        )
+        r_healthy = await ledgers.recharge(
+            tenant_id=healthy_tid,
+            amount_micros=42_000,
+            idempotency_key="healthy-r1",
+        )
+    assert r2.ledger_id > r1.ledger_id
+
+    # healthy_tid 在 Redis 余额准确，funded_tid 键被清空，且无在途预占、无 Stream 消息
+    await redis_client.set(f"{BALANCE_KEY_PREFIX}{healthy_tid}", "42000")
+    await redis_client.set(f"{WATERMARK_KEY_PREFIX}{healthy_tid}", str(r_healthy.ledger_id))
+    await redis_client.delete(
+        f"{BALANCE_KEY_PREFIX}{funded_tid}",
+        f"{WATERMARK_KEY_PREFIX}{funded_tid}",
+        INFLIGHT_ZSET_KEY,
+        BILLING_STREAM_KEY,
+    )
+
+    reconciled_calls: list[int] = []
+    reconciler = Reconciler(session_factory, redis_client, settings)
+    orig_reconcile_tenant = reconciler.reconcile_tenant
+
+    async def _spy_reconcile(
+        tenant_id: int,
+        *,
+        max_attempts: int = 3,
+        abort_check: object = None,
+    ) -> tuple[bool, int]:
+        reconciled_calls.append(tenant_id)
+        return await orig_reconcile_tenant(
+            tenant_id,
+            max_attempts=max_attempts,
+            abort_check=abort_check,  # type: ignore[arg-type]
+        )
+
+    monkeypatch.setattr(reconciler, "reconcile_tenant", _spy_reconcile)
+
+    stats = await reconciler.run_once()
+    assert stats.lock_acquired is True
+    assert stats.tenants_checked == 2  # funded_tid + healthy_tid（empty_tid 未充值零余额不纳入）
+    assert stats.tenants_repaired == 1
+    assert reconciled_calls == [funded_tid]
+
+    assert await redis_client.get(f"{BALANCE_KEY_PREFIX}{funded_tid}") == "95000"
+    assert await redis_client.get(f"{WATERMARK_KEY_PREFIX}{funded_tid}") == str(r2.ledger_id)
+    assert await redis_client.exists(f"{BALANCE_KEY_PREFIX}{empty_tid}") == 0

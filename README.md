@@ -144,16 +144,16 @@ curl http://127.0.0.1:8001/mock/stats
 curl -X POST http://127.0.0.1:8001/mock/reset
 ```
 
-### 5. 数据面、多级缓存鉴权与多维原子限流（M2 / M3）
+### 5. 数据面、多级缓存鉴权、多维原子限流与流式预冻结计费（M2 ~ M4）
 
-网关数据面提供兼容 OpenAI Chat Completions 协议的同步/SSE 流式代理、多级缓存鉴权与多维原子限流（契约见 `DEV_SPEC.md` 6.8、6.9）；预冻结流式计费、分布式熔断与首包前故障转移分别在 M4 / M5 提供。
+网关数据面提供兼容 OpenAI Chat Completions 协议的同步/SSE 流式代理、多级缓存鉴权、多维原子限流，以及零超扣预冻结与多退少补流式计费（契约见 `DEV_SPEC.md` 6.8 ~ 6.10）；分布式熔断与首包前故障转移在 M5 提供。
 
 #### 接口与调用方式
 
 | 接口 | 说明 |
 | :--- | :--- |
-| `POST /v1/chat/completions` | 同步 JSON 与 SSE 流式（`stream=true`）透传；`model` 为**逻辑模型名**，网关经多级缓存鉴权与多维原子限流后按渠道映射替换为上游模型名 |
-| `GET /v1/models` | 需鉴权但**不经过限流器**；返回存在启用渠道映射的逻辑模型（按名称升序，`owned_by="fluxgate"`） |
+| `POST /v1/chat/completions` | 同步 JSON 与 SSE 流式（`stream=true`）透传；`model` 为**逻辑模型名**，网关经多级缓存鉴权、多维原子限流与最大费用原子预冻结后按渠道映射替换为上游模型名 |
+| `GET /v1/models` | 需鉴权但**不经过限流器与计费预冻结**；返回存在启用渠道映射的逻辑模型（按名称升序，`owned_by="fluxgate"`） |
 
 - **鉴权与错误语义**：`Authorization: Bearer fg-...`（由管理端 `POST /admin/tenants/{id}/api-keys` 签发）。缺失/格式错误/未知/已吊销 → `401 invalid_api_key`（消息完全相同，不泄露 Key 是否存在）；已过期 → `401 api_key_expired`；租户停用 → `403 tenant_suspended`。鉴权回源与渠道选择各用独立短会话，流式期间不占用 MySQL 连接。
 - **客户端 `base_url` 约定**：官方 SDK 使用 `base_url="http://<gateway>:8000/v1"`，例如：
@@ -204,19 +204,37 @@ curl -X POST http://127.0.0.1:8001/mock/reset
 
 - **Token 估算与独立线程池**：优先使用 `tiktoken`（`cl100k_base`，守护线程加载防离线卡死，超时优雅退化为 `ceil(len / 3)` 启发式且仅告警一次）；启发式模式下直接在事件循环内 $O(1)$ 计算零线程切换，`tiktoken` 模式下超过 `TOKENIZER_OFFLOAD_THRESHOLD_CHARS`（默认 `20000`）的长输入与工具定义序列化一并卸载至独立受限线程池（`fluxgate-tok`，与出站 DNS 线程池隔离）。
 
+#### 模型定价缓存、零超扣预冻结与多退少补结算（M4，`DEV_SPEC.md` 6.10.1 ~ 6.10.3）
+
+- **纯整数 `ceil` 微元计费公式**（`core/billing/pricing.py` `calc_token_cost_micros`）：所有金额以整数微元（`1 元 = 1,000,000 微元`）存储与计算，单价单位为每百万 Token 微元数（`input_micros_per_1m` / `output_micros_per_1m`）。全程仅使用 Python 任意精度整数运算，严禁任何浮点数参与：当分子为 `0` 时返回 `0`，否则按 `(prompt_tokens * input_micros_per_1m + completion_tokens * output_micros_per_1m + 999_999) // 1_000_000` 严格向上取整（`ceil`）。
+- **模型定价缓存 `PricingCache`（L1 + Pub/Sub 即时失效）**：
+  - 进程级 L1 `TTLCache`（容量 `1024`，TTL 复用 `AUTH_L1_TTL_SECONDS`），未配置定价的模型写入 `None` 负哨兵防穿透，同进程并发未命中经 `Singleflight` 合并回源。
+  - 管理端 `PUT /admin/pricings/{model_name}` 提交后立即淘汰本进程 L1，并通过 `channel:cache_invalidate` 广播 `{"type":"pricing","model_name":"..."}` 使全实例即时生效（失效序号标记阻止在途旧回源覆盖，Pub/Sub 重连后兜底清空 L1）。
+- **严格 Fail-Closed 与预冻结/结算状态机**（`core/billing/quota_manager.py`）：
+  - **计费层严禁 Fail-Open**：即使 `RATE_LIMIT_FAIL_OPEN=true`，只要存在可用渠道而模型未配置定价（`503 pricing_not_configured`），或计费 Redis / 冷启动回源 MySQL 不可用（`503 service_unavailable`），网关一律拒绝请求并回滚已占用的限流租约，绝不免费放行。
+  - **原子预冻结与冷启动带锁懒加载**：连接上游前按 `effective_max_tokens = (max_tokens ?? pricing.default_max_tokens) * n` 计算最大可能费用 `max_freeze`，经 `quota_prefreeze.lua` 原子扣减 `quota:balance:{tid}` 并登记 `quota:reservation:{internal_request_id}` 与 `quota:inflight_zset`（余额不足返回 `402 insufficient_quota` 并回滚限流租约）。若 `quota:balance:{tid}` 缺失，经进程内 `Singleflight` + `quota:lock:init:{tid}` 读取在途冻结额（`ZRANGE quota:inflight_zset`）、未裁剪 `stream:billing_ledger`（截止 `last-generated-id`）与单次 MySQL `REPEATABLE READ` 快照，调用 `quota_init_balance.lua` 原子初始化热余额与单调不减的充值水位。流式期间伴随任务周期调用 `quota_renew.lua` 续期。
+  - **三重幂等多退少补结算**：预冻结成功后同步执行 `lease.handoff_to_settlement()` 将并发槽释放与 TPM 回补所有权移交结算脚本（含 `EVALSHA` 在途取消防孤儿补偿）。流结束/异常/断连在 `asyncio.shield` 保护下执行 `quota_settle.lua`（以 `DEL quota:reservation:{req_id} == 1` 为全部副作用唯一门控，与 `quota_reclaim.lua` 严格互斥）：① 首包前失败 `actual_cost=0`（`usage_source="none"`）全额退款且不写账务流；② 上游返回官方 `usage` 按 `upstream` 计费；③ 首包后断连/断流/缺省 `usage` 按已输出文本 `estimated` 估算计费（超过保留上限的截断部分补计 `ceil(extra / 3)`），所有实际扣费均受 `max_freeze` 二次封顶，原子退回 `max_freeze - actual_cost`、释放并发槽、回补多余预估 TPM，并向 `stream:billing_ledger`（`actual_cost > 0`）与 `stream:request_logs` 追加事件。
+- **充值水位防双倍加款与乱序去重**（`storage/redis/balance_sync.py` + `incrby_if_exists.lua`）：管理端 `POST /admin/tenants/{id}/recharges` 提交 MySQL 后调用 `incrby_if_exists.lua` 同步热余额：当 `ledger_id <= quota:recharge_watermark:{tid}` 时直接跳过（该笔充值已包含在懒加载或对账快照中，彻底杜绝双倍加款）；同时以 `quota:recharge_applied:{ledger_id}`（`EX 600`）做单笔幂等去重而不盲目抬高水位，允许并发新充值乱序到达 Redis 时全部准确入账。
+- **管理端资金流水游标分页查询**（`api/admin/analytics.py`）：
+  - `GET /admin/tenants/{tenant_id}/ledgers`：查询指定租户的资金变动流水（租户不存在返回 `404`），支持可选 `change_type`（`RECHARGE` / `CONSUME` / `ADJUST`）、`cursor`（上一页 `next_cursor`，走 `WHERE id < cursor ORDER BY id DESC` 精准命中 `idx_tenant_id_id`）与 `limit`（默认 `20`，范围 `1..100`），返回 `{items, next_cursor, has_more}`。
+  - `GET /admin/ledgers`：全局资金流水游标分页查询，支持可选 `tenant_id`、`change_type`、`cursor`、`limit` 过滤。
+
 #### 首包前错误映射
 
 首包前（尚未向客户端发出 `200`）的失败一律映射为 HTTP 错误响应；错误体使用固定文案，**永不包含**上游原文中的密钥或内部地址。
 
-| 上游表现 | 客户端收到 | `error.code` |
+| 触发场景 / 上游表现 | 客户端收到 | `error.code` |
 | :--- | :--- | :--- |
-| `429` | `429`（透传纯数字的 `Retry-After`） | `upstream_rate_limited` |
-| `401` / `403` / `407`（拒绝的是网关配置的渠道密钥） | `502` | `upstream_error` |
-| 其他 `4xx` | 同状态码（错误体清洗） | `upstream_client_error` |
-| `5xx`、连接失败、协议错误（含非 SSE 的 `Content-Type`、空流、首事件为错误对象、首个事件前缓冲超限、非流式非 JSON/过大） | `502` | `upstream_error` |
+| 租户可用余额不足以预冻结本次请求最大预估费用（`max_freeze`） | `402` | `insufficient_quota` |
+| 无可用渠道/模型映射 | `404` | `model_not_found` |
+| 存在可用渠道但逻辑模型尚未配置计费单价（严格 fail-closed） | `503` | `pricing_not_configured` |
+| 计费层存储故障（Redis 或冷启动回源 MySQL 不可用，不受 `RATE_LIMIT_FAIL_OPEN` 影响，严格 fail-closed） | `503` | `service_unavailable` |
+| 上游返回 `429` | `429`（透传纯数字的 `Retry-After`） | `upstream_rate_limited` |
+| 上游返回 `401` / `403` / `407`（拒绝的是网关配置的渠道密钥） | `502` | `upstream_error` |
+| 上游返回其他 `4xx` | 同状态码（错误体清洗） | `upstream_client_error` |
+| 上游 `5xx`、连接失败、协议错误（含非 SSE 的 `Content-Type`、空流、首事件为错误对象、首个事件前缓冲超限、非流式非 JSON/过大） | `502` | `upstream_error` |
 | 连接/首包超过渠道 `timeout_ms` | `504` | `upstream_timeout` |
 | 上游连接池耗尽（`UPSTREAM_POOL_TIMEOUT_SECONDS`） | `503` | `upstream_unavailable` |
-| 无可用渠道/模型映射 | `404` | `model_not_found` |
 
 #### 首包后断流语义（SDK 可见的截断）
 
@@ -296,9 +314,9 @@ docker compose --profile app up -d --wait workers
   - 严格对齐 M1 充值的 InnoDB 加锁顺序：只读快速路径核查 `quota_ledgers.uk_request_id` → `UPDATE tenants SET balance_micros = balance_micros - :amount WHERE id = :tid`（排他行锁）→ 同事务读取扣减后余额 → `INSERT quota_ledgers(change_type='CONSUME', ...)`；若并发竞态撞击 `uk_request_id`（MySQL `1062`），立即完整 `ROLLBACK` 撤销刚才的 `UPDATE` 并 `XACK`，杜绝死锁与重复扣款。
   - **死信隔离与精确裁剪**：字段畸形、租户不存在等毒丸消息立即转入 `stream:billing_dlq` 并 `XACK`；瞬时数据库故障结合 `XPENDING` 投递计数与本地重试计数，达到 `BILLING_MAX_DELIVERIES` 后路由至 `stream:billing_dlq`（携带原始字段与 `original_stream_id`、`deliveries`、`error_reason`、`failed_at_ms`，输出 `event=billing_dlq_routed`）。定期通过 `XINFO GROUPS` 与 `XPENDING` 计算安全裁剪边界执行精确 `XTRIM stream:billing_ledger MINID = <min_safe_id>`（严禁 `MAXLEN ~`），确保未消费与未 ACK 消息零丢失。
 - **僵尸预占回收与无锁乐观 CAS 对账（`workers/reconciler.py` + `quota_reclaim.lua` + `quota_repair_balance.lua`）**：
-  - 依托分布式互斥锁 `quota:lock:reconciler`（长批次自动续租）保证全局单实例执行。
+  - 依托分布式互斥锁 `quota:lock:reconciler`（长批次自动续租 + 本地单调时钟截止线监控，锁丢失立即中止当轮剩余操作）保证全局单实例执行。
   - **阶段 1（僵尸预占回收，D5 全额退款）**：扫描 `quota:inflight_zset` 超期项，由 `quota_reclaim.lua` 二次校验未续租且 `reservation` 仍存在后，原子删除凭证、清理并发槽、全额退回 `max_freeze` 并按桶 `cap` 封顶回补 TPM，输出 `event=reconciler_reclaim`。
-  - **阶段 2（1.3 不变式核验与 CAS 修复）**：先采集租户 Redis 状态指纹与 Stream 消息，再在单次 MySQL `REPEATABLE READ` 只读事务中读取 `(balance_micros, max_recharge_id)` 及已落库 `request_id` 集合，计算期望可用余额 `expected = max(0, mysql_balance - unpersisted_stream_sum - inflight_sum)`。若存在偏差或余额 Key 缺失，调用 `quota_repair_balance.lua` 仅在 Redis 当前指纹未发生变化时原子覆盖 `quota:balance:{tid}` 并推进 `quota:recharge_watermark:{tid}`（并发穿插时放弃覆盖并最多重试 3 次），输出 `event=reconciler_drift_repaired`。
+  - **阶段 2（1.3 不变式批量初筛与 CAS 修复）**：每轮一次性读取全局 `quota:balance:*`、`ZRANGE quota:inflight_zset 0 -1` 与 `stream:billing_ledger` 快照，结合 MySQL `REPEATABLE READ` 批量快照（含自动发现有正余额或充值历史的活跃租户，健康租户免去慢 `RECHARGE` 水位聚合查询）；**仅对检测到漂移或 `quota:balance:{tid}` 缺失的租户**采集单租户精确指纹并调用 `quota_repair_balance.lua` 在指纹未变前提下原子覆盖 `quota:balance:{tid}`、按单调不减推进 `quota:recharge_watermark:{tid}`（并发穿插时放弃覆盖并最多重试 3 次），输出 `event=reconciler_drift_repaired`。
 
 #### 异步账务与对账配置（M4）
 

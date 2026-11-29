@@ -11,6 +11,7 @@ from fluxgate.storage.mysql.models import (
     QuotaLedger,
     RequestLog,
     Tenant,
+    UsageSource,
 )
 
 pytestmark = pytest.mark.unit
@@ -42,3 +43,9 @@ def test_key_hash_is_ascii_bin() -> None:
 
 def test_non_identifier_text_columns_keep_table_collation() -> None:
     assert "COLLATE utf8mb4_bin" not in _ddl(Tenant).split("PRIMARY KEY")[0]
+
+
+def test_usage_source_enum_includes_none_for_pre_first_byte_failures() -> None:
+    assert UsageSource.NONE.value == "none"
+    assert UsageSource("none") is UsageSource.NONE
+    assert {member.value for member in UsageSource} == {"upstream", "estimated", "none"}

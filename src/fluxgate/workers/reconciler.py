@@ -17,6 +17,7 @@ import contextlib
 import logging
 import os
 import socket
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -115,6 +116,7 @@ class Reconciler:
         *,
         registry: LuaScriptRegistry | None = None,
         lock_ttl_ms: int | None = None,
+        timer: Callable[[], float] = time.monotonic,
         on_before_cas_hook: Callable[[int, TenantRedisFingerprint], Awaitable[None]] | None = None,
         on_inside_lock_hook: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
@@ -124,6 +126,7 @@ class Reconciler:
         self._registry = registry if registry is not None else get_lua_registry(redis)
         default_ttl_ms = max(self._settings.reconciler_interval_seconds * 2, 30) * 1000
         self._lock_ttl_ms = lock_ttl_ms if lock_ttl_ms is not None else default_ttl_ms
+        self._timer = timer
         self._on_before_cas_hook = on_before_cas_hook
         self._on_inside_lock_hook = on_inside_lock_hook
 
@@ -152,12 +155,20 @@ class Reconciler:
         self,
         owner: str,
         lost_event: asyncio.Event,
+        *,
+        initial_expires_at: float | None = None,
     ) -> None:
-        interval_s = max(0.05, (self._lock_ttl_ms / 1000.0) / 3.0)
+        ttl_s = self._lock_ttl_ms / 1000.0
+        expires_at = (
+            initial_expires_at if initial_expires_at is not None else (self._timer() + ttl_s)
+        )
+        interval_s = max(0.05, ttl_s / 3.0)
         while not lost_event.is_set():
             try:
                 await asyncio.sleep(interval_s)
-                if not await self._renew_lock_once(owner):
+                if await self._renew_lock_once(owner):
+                    expires_at = self._timer() + ttl_s
+                else:
                     logger.warning(
                         "Reconciler distributed lock lost during batch execution",
                         extra={"event": "reconciler_lock_lost", "owner": owner},
@@ -167,6 +178,14 @@ class Reconciler:
             except asyncio.CancelledError:
                 raise
             except Exception:
+                if self._timer() >= expires_at:
+                    logger.warning(
+                        "Reconciler distributed lock expired locally after renewal failures",
+                        extra={"event": "reconciler_lock_lost", "owner": owner},
+                        exc_info=True,
+                    )
+                    lost_event.set()
+                    return
                 logger.warning("Failed to renew reconciler lock", exc_info=True)
 
     async def reclaim_expired_reservations(
@@ -263,8 +282,80 @@ class Reconciler:
 
         return last_stream_id, entries
 
+    async def _scan_redis_balances(self) -> dict[int, int | None]:
+        """扫描 ``quota:balance:*`` 并批量读取当前整数余额（存在但内容损坏记为 ``None``）。"""
+        bal_entries: list[tuple[int, str]] = []
+        async for raw_key in self._redis.scan_iter(
+            match=f"{BALANCE_KEY_PREFIX}*",
+            count=_KEY_SCAN_COUNT,
+        ):
+            key_str = _to_text(raw_key)
+            suffix = key_str[len(BALANCE_KEY_PREFIX) :]
+            tid = _parse_positive_int(suffix)
+            if tid is not None:
+                bal_entries.append((tid, key_str))
+
+        if not bal_entries:
+            return {}
+
+        balances: dict[int, int | None] = {}
+        for idx in range(0, len(bal_entries), _STREAM_SCAN_BATCH):
+            chunk = bal_entries[idx : idx + _STREAM_SCAN_BATCH]
+            async with self._redis.pipeline(transaction=False) as pipe:
+                for _tid, key_str in chunk:
+                    pipe.exists(key_str)
+                    pipe.get(key_str)
+                raw_results = await pipe.execute()
+            for pair_idx, (tid, _key_str) in enumerate(chunk):
+                exists_flag = bool(raw_results[pair_idx * 2])
+                raw_val = raw_results[pair_idx * 2 + 1]
+                if not exists_flag or raw_val is None:
+                    continue
+                balances[tid] = _parse_signed_int(_to_text(raw_val))
+        return balances
+
+    async def _scan_global_inflight_by_tenant(self) -> dict[int, int]:
+        """基于 ``ZRANGE quota:inflight_zset 0 -1`` + 批量 ``HMGET`` 按租户汇总在途冻结额。"""
+        zmembers = await self._redis.zrange(INFLIGHT_ZSET_KEY, 0, -1)
+        if not zmembers:
+            return {}
+
+        res_keys = list(dict.fromkeys(f"{RESERVATION_KEY_PREFIX}{_to_text(m)}" for m in zmembers))
+        totals: dict[int, int] = {}
+        for idx in range(0, len(res_keys), _STREAM_SCAN_BATCH):
+            chunk = res_keys[idx : idx + _STREAM_SCAN_BATCH]
+            async with self._redis.pipeline(transaction=False) as pipe:
+                for res_key in chunk:
+                    pipe.hmget(res_key, "tenant_id", "max_freeze")
+                rows = await pipe.execute()
+            for hm in rows:
+                if not hm or hm[0] is None:
+                    continue
+                tid = _parse_positive_int(_to_text(hm[0]))
+                if tid is None:
+                    continue
+                totals.setdefault(tid, 0)
+                mf = _parse_signed_int(_to_text(hm[1]) if hm[1] is not None else "0") or 0
+                if mf > 0:
+                    totals[tid] += mf
+        return totals
+
+    async def _scan_stream_consumes_by_tenant(self) -> dict[int, dict[str, int]]:
+        """一次性读取 ``stream:billing_ledger`` 快照并按 ``tenant_id`` 分桶去重消费记录。"""
+        _last_id, stream_entries = await self._scan_stream_snapshot()
+        buckets: dict[int, dict[str, int]] = {}
+        for sid, fields in stream_entries:
+            try:
+                parsed = parse_billing_message(sid, fields)
+            except InvalidBillingMessageError:
+                continue
+            tenant_map = buckets.setdefault(parsed.tenant_id, {})
+            if parsed.request_id not in tenant_map:
+                tenant_map[parsed.request_id] = parsed.amount_micros
+        return buckets
+
     async def discover_active_tenant_ids(self) -> set[int]:
-        """枚举当前在余额键、预占凭证或账务 Stream 中出现的活跃租户 ID。"""
+        """枚举当前在 Redis（余额键、在途预占、账务流）或 MySQL 有余额/充值记录的活跃租户 ID。"""
         tenant_ids: set[int] = set()
 
         async for bal_key in self._redis.scan_iter(
@@ -276,27 +367,8 @@ class Reconciler:
             if tid is not None:
                 tenant_ids.add(tid)
 
-        res_keys: set[str] = {
-            _to_text(key)
-            async for key in self._redis.scan_iter(
-                match=f"{RESERVATION_KEY_PREFIX}*",
-                count=_KEY_SCAN_COUNT,
-            )
-        }
-        zmembers = await self._redis.zrange(INFLIGHT_ZSET_KEY, 0, -1)
-        for member in zmembers:
-            res_keys.add(f"{RESERVATION_KEY_PREFIX}{_to_text(member)}")
-
-        if res_keys:
-            ordered_res_keys = sorted(res_keys)
-            async with self._redis.pipeline(transaction=False) as pipe:
-                for res_key in ordered_res_keys:
-                    pipe.hget(res_key, "tenant_id")
-                raw_tids = await pipe.execute()
-            for raw_tid in raw_tids:
-                tid = _parse_positive_int(str(raw_tid) if raw_tid is not None else None)
-                if tid is not None:
-                    tenant_ids.add(tid)
+        inflight_by_tid = await self._scan_global_inflight_by_tenant()
+        tenant_ids.update(inflight_by_tid.keys())
 
         _last_id, stream_entries = await self._scan_stream_snapshot()
         for _sid, fields in stream_entries:
@@ -306,6 +378,12 @@ class Reconciler:
             if tid is not None:
                 tenant_ids.add(tid)
 
+        async with self._session_factory() as session:
+            if hasattr(session, "scalars"):
+                tenant_ids.update(
+                    await BillingSinkRepository(session).list_active_funded_tenant_ids()
+                )
+
         return tenant_ids
 
     async def collect_tenant_fingerprint(self, tenant_id: int) -> TenantRedisFingerprint:
@@ -313,18 +391,11 @@ class Reconciler:
         tid_str = str(tenant_id)
         bal_key = f"{BALANCE_KEY_PREFIX}{tenant_id}"
 
-        # 先收集候选 reservation 键集合（覆盖 inflight_zset 与直接扫描到的 quota:reservation:*）
-        scanned_res_keys: set[str] = {
-            _to_text(key)
-            async for key in self._redis.scan_iter(
-                match=f"{RESERVATION_KEY_PREFIX}*",
-                count=_KEY_SCAN_COUNT,
-            )
-        }
+        # 基于 quota:inflight_zset 收集候选 reservation 键集合（免除全库 SCAN quota:reservation:*）
         zmembers_initial = await self._redis.zrange(INFLIGHT_ZSET_KEY, 0, -1)
-        for member in zmembers_initial:
-            scanned_res_keys.add(f"{RESERVATION_KEY_PREFIX}{_to_text(member)}")
-        ordered_candidates = sorted(scanned_res_keys)
+        ordered_candidates = sorted(
+            {f"{RESERVATION_KEY_PREFIX}{_to_text(member)}" for member in zmembers_initial}
+        )
 
         async with self._redis.pipeline(transaction=True) as pipe:
             pipe.exists(bal_key)
@@ -409,6 +480,7 @@ class Reconciler:
         tenant_id: int,
         *,
         max_attempts: int = MAX_CAS_ATTEMPTS,
+        abort_check: Callable[[], bool] | None = None,
     ) -> tuple[bool, int]:
         """核验并按需无锁乐观 CAS 修复单个租户的 Redis 余额与充值水位。
 
@@ -416,6 +488,9 @@ class Reconciler:
         """
         cas_aborts = 0
         for attempt in range(1, max_attempts + 1):
+            if abort_check is not None and abort_check():
+                return False, cas_aborts
+
             fingerprint = await self.collect_tenant_fingerprint(tenant_id)
 
             stream_req_ids = [req_id for req_id, _ in fingerprint.stream_consumes]
@@ -441,6 +516,9 @@ class Reconciler:
 
             if self._on_before_cas_hook is not None:
                 await self._on_before_cas_hook(attempt, fingerprint)
+
+            if abort_check is not None and abort_check():
+                return False, cas_aborts
 
             applied = int(
                 await self._registry.run(
@@ -501,9 +579,12 @@ class Reconciler:
         if not acquired:
             return ReconcileRunStats(lock_acquired=False)
 
+        initial_expires_at = self._timer() + self._lock_ttl_ms / 1000.0
         stats = ReconcileRunStats(lock_acquired=True)
         lock_lost = asyncio.Event()
-        renew_task = asyncio.create_task(self._lock_renewal_loop(owner, lock_lost))
+        renew_task = asyncio.create_task(
+            self._lock_renewal_loop(owner, lock_lost, initial_expires_at=initial_expires_at)
+        )
 
         def _should_abort() -> bool:
             return lock_lost.is_set() or (stop_event is not None and stop_event.is_set())
@@ -522,12 +603,55 @@ class Reconciler:
             if _should_abort():
                 return stats
 
-            tenant_ids = sorted(await self.discover_active_tenant_ids())
+            # 阶段 2 批量初筛：读取全局余额、在途预占（ZRANGE）与账务流快照，免除逐租户全库 SCAN
+            redis_balances = await self._scan_redis_balances()
+            inflight_by_tid = await self._scan_global_inflight_by_tenant()
+            stream_by_tid = await self._scan_stream_consumes_by_tenant()
+
+            if _should_abort():
+                return stats
+
+            redis_discovered_tids = set(redis_balances) | set(inflight_by_tid) | set(stream_by_tid)
+            all_stream_req_ids = [
+                req_id for req_map in stream_by_tid.values() for req_id in req_map
+            ]
+
+            async with self._session_factory() as session:
+                sink = BillingSinkRepository(session)
+                snapshots = await sink.fetch_tenants_reconcile_snapshots(
+                    redis_discovered_tids,
+                    all_stream_req_ids,
+                    include_recharge_watermarks=False,
+                    discover_funded_active_tenants=True,
+                )
+
+            tenant_ids = sorted(redis_discovered_tids | set(snapshots))
             for tid in tenant_ids:
                 if _should_abort():
                     break
                 stats.tenants_checked += 1
-                repaired, aborts = await self.reconcile_tenant(tid)
+                snap = snapshots.get(tid)
+                if snap is None:
+                    continue
+
+                if tid in redis_balances and redis_balances[tid] is not None:
+                    prelim_unpersisted = sum(
+                        amt
+                        for req_id, amt in stream_by_tid.get(tid, {}).items()
+                        if req_id not in snap.persisted_request_ids
+                    )
+                    prelim_inflight = inflight_by_tid.get(tid, 0)
+                    prelim_expected = max(
+                        0,
+                        snap.mysql_balance_micros - prelim_unpersisted - prelim_inflight,
+                    )
+                    if redis_balances[tid] == prelim_expected:
+                        continue
+
+                repaired, aborts = await self.reconcile_tenant(
+                    tid,
+                    abort_check=_should_abort,
+                )
                 stats.cas_aborts += aborts
                 if repaired:
                     stats.tenants_repaired += 1

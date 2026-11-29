@@ -189,3 +189,18 @@ def test_compose_app_services_pass_every_m4_setting_with_the_code_default(
 def test_readme_documents_every_m4_setting(field: str) -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert f"`{field.upper()}`" in readme
+
+
+def test_readme_documents_m4_dataplane_billing_errors_and_ledger_endpoints() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "预冻结流式计费、分布式熔断与首包前故障转移分别在 M4 / M5 提供" not in readme
+    for expected_token in (
+        "`insufficient_quota`",
+        "`pricing_not_configured`",
+        "`PricingCache`",
+        "`calc_token_cost_micros`",
+        "`quota:recharge_watermark:{tid}`",
+        "`GET /admin/tenants/{tenant_id}/ledgers`",
+        "`GET /admin/ledgers`",
+    ):
+        assert expected_token in readme, f"Missing {expected_token} in README.md"

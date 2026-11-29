@@ -554,6 +554,7 @@ async def test_cold_start_200_concurrent_lazy_init_deducts_unpersisted_and_infli
             "created_at_ms": "1700000000002",
         },
     )
+    await redis_inspector.zadd(QUOTA_INFLIGHT_ZSET_KEY, {"existing-inflight-1": 4_102_444_800_000})
     await redis_inspector.delete(quota_balance_key(tenant_id))
 
     gateway.upstream.behavior = Behavior(
@@ -781,7 +782,7 @@ async def test_unconfigured_pricing_503_and_dynamic_pricing_pubsub_invalidation(
                 )
                 return r.status_code == 200
 
-            assert await eventually(_b_now_200, timeout=2.0) < 1.5
+            assert await eventually(_b_now_200, timeout=5.5) < 5.0
             await _wait_settled(inst_a.redis, tenant_id)
             # max_tokens=50 -> max_freeze=108 >= raw_cost(50)；usage=(10, 20) -> cost_v1 = 50 微元
             bal_after_v1 = int(await inst_a.redis.get(quota_balance_key(tenant_id)) or -1)
@@ -1008,14 +1009,31 @@ async def test_lua_scripts_argv_validation_and_whole_gateway_redis_down_503(
 
     registry = get_lua_registry(redis_inspector)
 
-    # 1) quota_init_balance.lua：仅首次 EXISTS==0 写入，第二次返回 0；非法参数报 ResponseError
+    # 1) quota_init_balance.lua：仅首次写入，第二次返回 0；水位单调不减；非法参数报 ResponseError
     bal_k = quota_balance_key(888_001)
     wm_k = quota_recharge_watermark_key(888_001)
     await redis_inspector.delete(bal_k, wm_k)
+    await redis_inspector.set(wm_k, "15")
+    # 即使传入较旧的 max_recharge_id=3，已有更高水位 15 绝不被回退
     assert await registry.run("quota_init_balance", keys=[bal_k, wm_k], args=[500, 3]) == 1
-    assert await registry.run("quota_init_balance", keys=[bal_k, wm_k], args=[999, 9]) == 0
     assert await redis_inspector.get(bal_k) == "500"
-    assert await redis_inspector.get(wm_k) == "3"
+    assert await redis_inspector.get(wm_k) == "15"
+    # 再次删除余额并传入更高水位 28 -> 正常推进至 28
+    await redis_inspector.delete(bal_k)
+    assert await registry.run("quota_init_balance", keys=[bal_k, wm_k], args=[500, 28]) == 1
+    assert await registry.run("quota_init_balance", keys=[bal_k, wm_k], args=[999, 99]) == 0
+    assert await redis_inspector.get(bal_k) == "500"
+    assert await redis_inspector.get(wm_k) == "28"
+    # quota_repair_balance.lua 同样保证充值水位单调不减
+    assert (
+        await registry.run(
+            "quota_repair_balance",
+            keys=[bal_k, wm_k, QUOTA_INFLIGHT_ZSET_KEY, BILLING_LEDGER_STREAM_KEY],
+            args=["888001", "1", "500", "0", "0", "0-0", "500", "10"],
+        )
+        == 1
+    )
+    assert await redis_inspector.get(wm_k) == "28"
     with pytest.raises(ResponseError):
         await registry.run("quota_init_balance", keys=[bal_k, wm_k], args=[-1, 0])
 

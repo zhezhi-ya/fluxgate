@@ -23,12 +23,12 @@ import contextlib
 import logging
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from functools import partial
 from typing import TYPE_CHECKING, Any, Final
 
-from redis.exceptions import RedisError
+from redis.exceptions import RedisError, ResponseError
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -76,6 +76,10 @@ LOCK_MAX_WAIT_SECONDS: Final = 1.0
 _POST_PREFREEZE_TIMEOUT_S: Final = 5.0
 _WARN_INTERVAL_S: Final = 30.0
 _BACKEND_FAILURES: Final = (RedisError, OSError, TimeoutError, SQLAlchemyError)
+_CONSUME_REQUEST_ID_PREFIX: Final = "consume:"
+_MAX_LEDGER_REQUEST_ID_LEN: Final = 191
+_MYSQL_BIGINT_MAX: Final = (1 << 63) - 1
+_MAX_STREAM_SEQ: Final = (1 << 64) - 1
 
 _last_warn_at: dict[str, float] = {}
 
@@ -104,11 +108,66 @@ def quota_init_lock_key(tenant_id: int) -> str:
     return f"{QUOTA_INIT_LOCK_KEY_PREFIX}{tenant_id}"
 
 
+def _to_str(value: object) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _parse_positive_bigint_str(raw: str | None) -> int | None:
+    if raw is None or not raw or not raw.isascii() or not raw.isdigit():
+        return None
+    val = int(raw, 10)
+    if val <= 0 or val > _MYSQL_BIGINT_MAX:
+        return None
+    return val
+
+
+def _extract_tenant_stream_consume(
+    fields_map: Mapping[Any, Any],
+    *,
+    target_tenant_id: int,
+) -> tuple[str, int] | None:
+    """按与 ``BillingConsumer.parse_billing_message`` 一致的口径提取有效消费流水字段。"""
+    normalized = {_to_str(k): _to_str(v) for k, v in fields_map.items()}
+    tid = _parse_positive_bigint_str(normalized.get("tenant_id"))
+    if tid != target_tenant_id:
+        return None
+
+    req_id = normalized.get("request_id")
+    if (
+        req_id is None
+        or not req_id.startswith(_CONSUME_REQUEST_ID_PREFIX)
+        or len(req_id) <= len(_CONSUME_REQUEST_ID_PREFIX)
+        or len(req_id) > _MAX_LEDGER_REQUEST_ID_LEN
+        or "\x00" in req_id
+    ):
+        return None
+    suffix = req_id[len(_CONSUME_REQUEST_ID_PREFIX) :]
+    if not suffix or suffix != suffix.strip():
+        return None
+
+    amt = _parse_positive_bigint_str(normalized.get("amount_micros"))
+    if amt is None:
+        return None
+    return req_id, amt
+
+
 def _next_stream_min_id(entry_id: str) -> str:
     """根据 Redis Stream ID ``<ms>-<seq>`` 计算严格大于它的下一查询起点。"""
     ms_part, sep, seq_part = entry_id.partition("-")
-    if sep and ms_part.isdigit() and seq_part.isdigit():
-        return f"{ms_part}-{int(seq_part) + 1}"
+    if (
+        sep
+        and ms_part.isascii()
+        and seq_part.isascii()
+        and ms_part.isdigit()
+        and seq_part.isdigit()
+    ):
+        ms = int(ms_part, 10)
+        seq = int(seq_part, 10)
+        if seq < _MAX_STREAM_SEQ:
+            return f"{ms}-{seq + 1}"
+        return f"{ms + 1}-0"
     return f"({entry_id}"
 
 
@@ -514,15 +573,23 @@ class QuotaManager:
         )
 
     async def _scan_tenant_inflight_sum(self, tenant_id: int) -> int:
-        if not hasattr(self._redis, "scan_iter"):
-            return 0
-        res_keys = [
-            key
-            async for key in self._redis.scan_iter(
-                match=f"{QUOTA_RESERVATION_KEY_PREFIX}*",
-                count=500,
+        res_keys: list[str]
+        if hasattr(self._redis, "zrange"):
+            zmembers = await self._redis.zrange(QUOTA_INFLIGHT_ZSET_KEY, 0, -1)
+            res_keys = list(
+                dict.fromkeys(quota_reservation_key(_to_str(m)) for m in (zmembers or []))
             )
-        ]
+        elif hasattr(self._redis, "scan_iter"):
+            res_keys = [
+                _to_str(key)
+                async for key in self._redis.scan_iter(
+                    match=f"{QUOTA_RESERVATION_KEY_PREFIX}*",
+                    count=500,
+                )
+            ]
+        else:
+            return 0
+
         if not res_keys:
             return 0
 
@@ -543,9 +610,9 @@ class QuotaManager:
                 raw_tid, raw_freeze = item[0], item[1]
                 if raw_tid is None or raw_freeze is None:
                     continue
-                if str(raw_tid) == target_tid:
+                if _to_str(raw_tid) == target_tid:
                     with contextlib.suppress(TypeError, ValueError):
-                        val = int(raw_freeze)
+                        val = int(_to_str(raw_freeze), 10)
                         if val > 0:
                             total += val
         return total
@@ -553,7 +620,20 @@ class QuotaManager:
     async def _scan_tenant_stream_consumptions(self, tenant_id: int) -> dict[str, int]:
         if not hasattr(self._redis, "xrange"):
             return {}
-        target_tid = str(tenant_id)
+
+        max_id = "+"
+        if hasattr(self._redis, "xinfo_stream"):
+            try:
+                info: Any = await self._redis.xinfo_stream(BILLING_LEDGER_STREAM_KEY)
+            except ResponseError as exc:
+                if "no such key" in str(exc).lower():
+                    return {}
+                raise
+            last_gen_raw = info.get("last-generated-id") if isinstance(info, Mapping) else None
+            max_id = _to_str(last_gen_raw) if last_gen_raw else "0-0"
+            if max_id in ("0-0", "0", ""):
+                return {}
+
         items: dict[str, int] = {}
         min_id = "-"
         batch_size = 500
@@ -561,26 +641,28 @@ class QuotaManager:
             entries = await self._redis.xrange(
                 BILLING_LEDGER_STREAM_KEY,
                 min=min_id,
-                max="+",
+                max=max_id,
                 count=batch_size,
             )
             if not entries:
                 break
             for _entry_id, fields_map in entries:
-                if not isinstance(fields_map, dict):
+                if not isinstance(fields_map, Mapping):
                     continue
-                if str(fields_map.get("tenant_id", "")) != target_tid:
-                    continue
-                req_id = fields_map.get("request_id")
-                raw_amt = fields_map.get("amount_micros")
-                if isinstance(req_id, str) and req_id and raw_amt is not None:
-                    with contextlib.suppress(TypeError, ValueError):
-                        amt = int(raw_amt)
-                        if amt > 0 and req_id not in items:
-                            items[req_id] = amt
+                extracted = _extract_tenant_stream_consume(
+                    fields_map,
+                    target_tenant_id=tenant_id,
+                )
+                if extracted is not None:
+                    req_id, amt = extracted
+                    if req_id not in items:
+                        items[req_id] = amt
             if len(entries) < batch_size:
                 break
-            min_id = _next_stream_min_id(str(entries[-1][0]))
+            last_entry_id = _to_str(entries[-1][0])
+            if last_entry_id == max_id:
+                break
+            min_id = _next_stream_min_id(last_entry_id)
         return items
 
     async def _query_mysql_snapshot(

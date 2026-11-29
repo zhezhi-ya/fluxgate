@@ -33,8 +33,14 @@ local expected_balance_raw = ARGV[3] or ''
 local expected_inflight_sum = tonumber(ARGV[4])
 local expected_inflight_count = tonumber(ARGV[5])
 local expected_last_stream_id = ARGV[6] or '0-0'
-local new_balance = tonumber(ARGV[7])
-local max_recharge_id = tonumber(ARGV[8])
+local raw_new_balance = ARGV[7]
+local raw_max_recharge_id = ARGV[8]
+local new_balance = (raw_new_balance ~= nil and string.match(raw_new_balance, '^%d+$'))
+    and tonumber(raw_new_balance)
+    or nil
+local max_recharge_id = (raw_max_recharge_id ~= nil and string.match(raw_max_recharge_id, '^%d+$'))
+    and tonumber(raw_max_recharge_id)
+    or nil
 
 if expected_inflight_sum == nil or expected_inflight_sum < 0 then
     return redis.error_reply('ERR invalid expected_inflight_sum')
@@ -42,10 +48,10 @@ end
 if expected_inflight_count == nil or expected_inflight_count < 0 then
     return redis.error_reply('ERR invalid expected_inflight_count')
 end
-if new_balance == nil or new_balance < 0 then
+if new_balance == nil or new_balance < 0 or new_balance == math.huge then
     return redis.error_reply('ERR invalid new_balance')
 end
-if max_recharge_id == nil or max_recharge_id < 0 then
+if max_recharge_id == nil or max_recharge_id < 0 or max_recharge_id == math.huge then
     return redis.error_reply('ERR invalid max_recharge_id')
 end
 
@@ -110,7 +116,35 @@ if cur_inflight_sum ~= expected_inflight_sum or cur_inflight_count ~= expected_i
     return 0
 end
 
--- 4. 指纹完全吻合：原子写入期望余额并推进充值水位
-redis.call('SET', KEYS[1], string.format('%.0f', new_balance))
-redis.call('SET', KEYS[2], string.format('%.0f', max_recharge_id))
+-- 4. 指纹完全吻合：原子写入期望余额并按单调不减原则推进充值水位
+local function max_uint_str(a_raw, b_raw)
+    local a = tostring(a_raw or '0')
+    if not string.match(a, '^%d+$') then
+        a = '0'
+    else
+        a = string.gsub(a, '^0+', '')
+        if a == '' then a = '0' end
+    end
+    local b = tostring(b_raw or '0')
+    if not string.match(b, '^%d+$') then
+        b = '0'
+    else
+        b = string.gsub(b, '^0+', '')
+        if b == '' then b = '0' end
+    end
+    if #a ~= #b then
+        return (#a > #b) and a or b
+    end
+    return (a >= b) and a or b
+end
+
+local norm_balance = string.gsub(raw_new_balance, '^0+', '')
+if norm_balance == '' then norm_balance = '0' end
+local cur_wm_raw = redis.call('GET', KEYS[2])
+local cur_wm = tonumber(cur_wm_raw or '0') or 0
+local _ = math.max(cur_wm, max_recharge_id)
+local next_wm = max_uint_str(cur_wm_raw or '0', raw_max_recharge_id)
+
+redis.call('SET', KEYS[1], norm_balance)
+redis.call('SET', KEYS[2], next_wm)
 return 1

@@ -549,3 +549,292 @@ async def test_install_signal_handlers_registers_and_restores_cleanly() -> None:
         assert not stop_event.is_set()
     finally:
         restore()
+
+
+# ==============================================================================
+# 7. XAUTOCLAIM 跨空页继续扫描、三元组 deleted_ids 告警与 (None, None) 防御
+# ==============================================================================
+class _MultiPageAutoclaimRedis(_FakeConsumerRedis):
+    def __init__(self, pages: list[Any]) -> None:
+        super().__init__(pending_deliveries=1)
+        self._pages = list(pages)
+        self.autoclaim_cursors: list[str] = []
+
+    async def xautoclaim(
+        self,
+        name: str,
+        groupname: str,
+        consumername: str,
+        min_idle_time: int,
+        start_id: str = "0-0",
+        count: int | None = None,
+    ) -> Any:
+        assert name == BILLING_STREAM_KEY
+        assert groupname == BILLING_GROUP_NAME
+        assert consumername
+        assert min_idle_time >= 100
+        assert count == 2
+        self.autoclaim_cursors.append(start_id)
+        return self._pages.pop(0)
+
+
+async def test_reclaim_pending_continues_past_empty_page_logs_deleted_ids_and_defends_none_tuple(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    pages: list[Any] = [
+        # 第 1 页：前部未超期使 entries 为空，但游标非 "0-0" 且携带 deleted_ids 三元组第 3 项
+        ("150-0", [], ["90-0", b"91-0"]),
+        # 第 2 页：混入 redis-py 8.x 的 (None, None)、合法幽灵项 ("160-0", None) 与尾部真实孤儿消息
+        (
+            "200-0",
+            [
+                (None, None),
+                ("None", None),
+                ("160-0", None),
+                (
+                    "170-0",
+                    {
+                        "request_id": "consume:tail-orphan-1",
+                        "tenant_id": "7",
+                        "amount_micros": "450",
+                    },
+                ),
+            ],
+            [],
+        ),
+        # 第 3 页：模拟 next_cursor == cursor 异常卡住游标，验证防死循环退出
+        ("200-0", [], []),
+    ]
+    fake_redis = _MultiPageAutoclaimRedis(pages)
+    settings = Settings(billing_stream_batch_size=2, billing_claim_idle_ms=100)
+    consumer = BillingConsumer(
+        _dummy_session_cm,  # type: ignore[arg-type]
+        fake_redis,  # type: ignore[arg-type]
+        settings,
+        consumer_name="c-paging",
+    )
+
+    persisted_calls: list[tuple[str, int, int]] = []
+
+    async def _fake_apply(self: Any, **kwargs: Any) -> ConsumeSinkResult:
+        persisted_calls.append((kwargs["request_id"], kwargs["tenant_id"], kwargs["amount_micros"]))
+        return ConsumeSinkResult(
+            request_id=kwargs["request_id"],
+            tenant_id=kwargs["tenant_id"],
+            amount_micros=kwargs["amount_micros"],
+            already_processed=False,
+            ledger_id=1,
+            balance_after_micros=9_550,
+        )
+
+    monkeypatch.setattr(
+        "fluxgate.workers.billing_consumer.BillingSinkRepository.apply_consume",
+        _fake_apply,
+    )
+    caplog.set_level(logging.ERROR)
+
+    stats = await consumer.reclaim_pending()
+    assert fake_redis.autoclaim_cursors == ["0-0", "150-0", "200-0"]
+    assert stats.fetched == 1
+    assert stats.persisted == 1
+    assert persisted_calls == [("consume:tail-orphan-1", 7, 450)]
+    # 仅合法幽灵项 160-0 与成功落库项 170-0 被 XACK，绝未传入 "None"
+    assert fake_redis.acked_ids == ["160-0", "170-0"]
+    assert "None" not in fake_redis.acked_ids
+
+    deleted_logs = [
+        rec
+        for rec in caplog.records
+        if getattr(rec, "event", None) == "billing_pel_entries_deleted"
+    ]
+    assert len(deleted_logs) == 1
+    assert getattr(deleted_logs[0], "deleted_ids", None) == ["90-0", "91-0"]
+
+
+# ==============================================================================
+# 8. Reconciler 批量初筛跳过健康租户、锁续租单调时钟截止线与中途锁丢失退出
+# ==============================================================================
+async def test_reconciler_run_once_skips_healthy_tenants_without_per_tenant_reconcile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reconciler = Reconciler(
+        _dummy_session_cm,  # type: ignore[arg-type]
+        object(),  # type: ignore[arg-type]
+        Settings(),
+        registry=_FakeRegistry([]),  # type: ignore[arg-type]
+    )
+
+    async def _fake_acquire(_r: Any, _k: str, _o: str, _ttl: int) -> bool:
+        return True
+
+    async def _fake_release(_reg: Any, _k: str, _o: str) -> bool:
+        return True
+
+    async def _fake_renew(_owner: str) -> bool:
+        return True
+
+    async def _fake_reclaim(*, abort_check: Any = None) -> tuple[int, int, int]:
+        _ = abort_check
+        return (0, 0, 0)
+
+    async def _fake_balances() -> dict[int, int | None]:
+        # tid=1 健康（75_000 == 100_000 - 15_000 - 10_000），tid=2 漂移，tid=3 缺失余额键
+        return {1: 75_000, 2: 999}
+
+    async def _fake_inflight() -> dict[int, int]:
+        return {1: 10_000}
+
+    async def _fake_stream() -> dict[int, dict[str, int]]:
+        return {1: {"consume:p1": 5_000, "consume:u1": 15_000}}
+
+    batch_calls: list[tuple[bool, bool]] = []
+
+    async def _fake_batch_snapshots(
+        self: Any,
+        tenant_ids: Any,
+        stream_request_ids: Any = (),
+        *,
+        include_recharge_watermarks: bool = True,
+        discover_funded_active_tenants: bool = False,
+    ) -> dict[int, TenantReconcileSnapshot]:
+        _ = (tenant_ids, stream_request_ids)
+        batch_calls.append((include_recharge_watermarks, discover_funded_active_tenants))
+        return {
+            1: TenantReconcileSnapshot(1, 100_000, 0, frozenset({"consume:p1"})),
+            2: TenantReconcileSnapshot(2, 50_000, 0, frozenset()),
+            3: TenantReconcileSnapshot(3, 80_000, 0, frozenset()),
+        }
+
+    reconciled_tids: list[int] = []
+
+    async def _spy_reconcile_tenant(
+        tid: int,
+        *,
+        max_attempts: int = 3,
+        abort_check: Any = None,
+    ) -> tuple[bool, int]:
+        _ = (max_attempts, abort_check)
+        reconciled_tids.append(tid)
+        return True, 0
+
+    monkeypatch.setattr("fluxgate.workers.reconciler.acquire_lock", _fake_acquire)
+    monkeypatch.setattr("fluxgate.workers.reconciler.release_lock", _fake_release)
+    monkeypatch.setattr(reconciler, "_renew_lock_once", _fake_renew)
+    monkeypatch.setattr(reconciler, "reclaim_expired_reservations", _fake_reclaim)
+    monkeypatch.setattr(reconciler, "_scan_redis_balances", _fake_balances)
+    monkeypatch.setattr(reconciler, "_scan_global_inflight_by_tenant", _fake_inflight)
+    monkeypatch.setattr(reconciler, "_scan_stream_consumes_by_tenant", _fake_stream)
+    monkeypatch.setattr(
+        "fluxgate.workers.reconciler.BillingSinkRepository.fetch_tenants_reconcile_snapshots",
+        _fake_batch_snapshots,
+    )
+    monkeypatch.setattr(reconciler, "reconcile_tenant", _spy_reconcile_tenant)
+
+    stats = await reconciler.run_once()
+    assert batch_calls == [(False, True)]
+    assert stats.tenants_checked == 3
+    assert stats.tenants_repaired == 2
+    # 健康租户 tid=1 未进入单租户精确指纹采集与慢水位 SQL，仅 tid=2 与缺失键的 tid=3 进入
+    assert reconciled_tids == [2, 3]
+
+
+async def test_reconciler_lock_renewal_monotonic_deadline_and_abort_before_repair_lua(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now_mono = 100.0
+
+    def _clock() -> float:
+        return now_mono
+
+    reg = _FakeRegistry([1])
+    reconciler = Reconciler(
+        _dummy_session_cm,  # type: ignore[arg-type]
+        object(),  # type: ignore[arg-type]
+        Settings(),
+        registry=reg,  # type: ignore[arg-type]
+        lock_ttl_ms=300,  # 0.30s TTL
+        timer=_clock,
+    )
+
+    # 1) 验证 _lock_renewal_loop：未超期异常不退出 -> 成功续期刷新截止线 -> 超新截止线立即置位退出
+    call_idx = 0
+
+    async def _scripted_renew(_owner: str) -> bool:
+        nonlocal call_idx, now_mono
+        call_idx += 1
+        if call_idx == 1:
+            now_mono = 100.20  # < 初始截止线 100.30，不退出
+            raise TimeoutError("transient redis jitter")
+        if call_idx == 2:
+            now_mono = 100.25  # 续租成功，截止线刷新至 100.55
+            return True
+        if call_idx == 3:
+            now_mono = 100.40  # 虽超过旧截止线 100.30，但小于刷新后的 100.55，仍不退出！
+            raise TimeoutError("second jitter before refreshed deadline")
+        now_mono = 100.56  # >= 100.55，锁在本地单调时钟上已过期，必须立即置位退出！
+        raise TimeoutError("prolonged blackout past ttl")
+
+    async def _fast_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(reconciler, "_renew_lock_once", _scripted_renew)
+    monkeypatch.setattr("fluxgate.workers.reconciler.asyncio.sleep", _fast_sleep)
+    caplog.set_level(logging.WARNING)
+
+    lost_event = asyncio.Event()
+    await reconciler._lock_renewal_loop("owner-1", lost_event, initial_expires_at=100.30)
+    assert lost_event.is_set()
+    assert call_idx == 4
+    assert any(getattr(rec, "event", None) == "reconciler_lock_lost" for rec in caplog.records)
+
+    # 2) 验证 reconcile_tenant 在调用修复 Lua 前二次检查 abort_check，锁丢失时绝不执行修复脚本
+    lock_lost_mid_tenant = False
+
+    async def _lose_lock_before_cas(_attempt: int, _fp: TenantRedisFingerprint) -> None:
+        nonlocal lock_lost_mid_tenant
+        lock_lost_mid_tenant = True
+
+    reconciler_abort = Reconciler(
+        _dummy_session_cm,  # type: ignore[arg-type]
+        object(),  # type: ignore[arg-type]
+        Settings(),
+        registry=reg,  # type: ignore[arg-type]
+        on_before_cas_hook=_lose_lock_before_cas,
+    )
+
+    async def _fp_missing(_tid: int) -> TenantRedisFingerprint:
+        return TenantRedisFingerprint(
+            tenant_id=9,
+            has_balance_key=False,
+            raw_balance="",
+            current_balance=None,
+            inflight_sum=0,
+            inflight_count=0,
+            reservation_keys=(),
+            stream_count_for_tid=0,
+            last_stream_id="0-0",
+            stream_consumes=(),
+        )
+
+    async def _snap_9(
+        self: Any,
+        tenant_id: int,
+        stream_request_ids: Any = (),
+    ) -> TenantReconcileSnapshot:
+        _ = stream_request_ids
+        return TenantReconcileSnapshot(tenant_id, 50_000, 3, frozenset())
+
+    monkeypatch.setattr(reconciler_abort, "collect_tenant_fingerprint", _fp_missing)
+    monkeypatch.setattr(
+        "fluxgate.workers.reconciler.BillingSinkRepository.fetch_tenant_reconcile_snapshot",
+        _snap_9,
+    )
+
+    repaired, aborts = await reconciler_abort.reconcile_tenant(
+        9,
+        abort_check=lambda: lock_lost_mid_tenant,
+    )
+    assert (repaired, aborts) == (False, 0)
+    assert reg.calls == []

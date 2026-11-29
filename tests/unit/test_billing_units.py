@@ -768,3 +768,106 @@ def test_analytics_registered_and_schemas_validate() -> None:
             created_at=now,
         )
     assert issubclass(QuotaExceededError, Exception)
+
+
+# ==================================== 6. 冷启动扫描基于 inflight_zset 与 Stream 上界对齐
+
+
+async def test_quota_manager_lazy_scans_use_inflight_zset_and_stream_last_generated_id() -> None:
+    class _SpyLazyScanRedis:
+        def __init__(self) -> None:
+            self.scan_called = False
+            self.xrange_calls: list[tuple[str, str, str, int]] = []
+
+        async def scan_iter(self, **_kwargs: Any) -> Any:
+            self.scan_called = True
+            if False:  # pragma: no cover
+                yield "never"
+
+        async def zrange(self, key: str, start: int, end: int) -> list[str]:
+            assert (key, start, end) == ("quota:inflight_zset", 0, -1)
+            return ["req-t11-a", "req-t99-b", "req-t11-c", "req-t11-a"]
+
+        async def hmget(self, key: str, *fields: str) -> list[str | None]:
+            assert fields == ("tenant_id", "max_freeze")
+            data: dict[str, list[str | None]] = {
+                "quota:reservation:req-t11-a": ["11", "320"],
+                "quota:reservation:req-t99-b": ["99", "999"],
+                "quota:reservation:req-t11-c": ["11", "180"],
+            }
+            return data.get(key, [None, None])
+
+        async def xinfo_stream(self, key: str) -> dict[str, Any]:
+            assert key == "stream:billing_ledger"
+            return {"last-generated-id": "1700000000099-0"}
+
+        async def xrange(
+            self,
+            key: str,
+            *,
+            min: str = "-",
+            max: str = "+",
+            count: int = 500,
+        ) -> list[tuple[str, dict[str, str]]]:
+            self.xrange_calls.append((key, min, max, count))
+            return [
+                (
+                    "1700000000001-0",
+                    {
+                        "request_id": "consume:valid-1",
+                        "tenant_id": "11",
+                        "amount_micros": "250",
+                    },
+                ),
+                (
+                    "1700000000002-0",
+                    {
+                        "request_id": "consume:valid-1",  # 重复投递去重
+                        "tenant_id": "11",
+                        "amount_micros": "999",
+                    },
+                ),
+                (
+                    "1700000000003-0",
+                    {
+                        "request_id": "bad-no-consume-prefix",  # 非 consume: 前缀忽略
+                        "tenant_id": "11",
+                        "amount_micros": "500",
+                    },
+                ),
+                (
+                    "1700000000004-0",
+                    {
+                        "request_id": "consume:zero-amt",  # 非正整数忽略
+                        "tenant_id": "11",
+                        "amount_micros": "0",
+                    },
+                ),
+                (
+                    "1700000000005-0",
+                    {
+                        "request_id": "consume:other-tenant",
+                        "tenant_id": "99",
+                        "amount_micros": "400",
+                    },
+                ),
+                (
+                    "1700000000099-0",
+                    {
+                        "request_id": "consume:valid-2",
+                        "tenant_id": "11",
+                        "amount_micros": "150",
+                    },
+                ),
+            ]
+
+    spy_redis = _SpyLazyScanRedis()
+    qm = QuotaManager(spy_redis, _noop_session_factory(), Settings(_env_file=None))
+
+    inflight_sum = await qm._scan_tenant_inflight_sum(11)
+    assert inflight_sum == 320 + 180
+    assert spy_redis.scan_called is False
+
+    consumes = await qm._scan_tenant_stream_consumptions(11)
+    assert consumes == {"consume:valid-1": 250, "consume:valid-2": 150}
+    assert spy_redis.xrange_calls == [("stream:billing_ledger", "-", "1700000000099-0", 500)]

@@ -69,6 +69,7 @@ class UsageSource(StrEnum):
 
     UPSTREAM = "upstream"
     ESTIMATED = "estimated"
+    NONE = "none"
 
 
 # 标识符列：大小写敏感的二进制排序规则

@@ -434,22 +434,40 @@ class BillingConsumer:
             if not claimed_raw or len(claimed_raw) < 2:
                 break
 
-            next_cursor = str(claimed_raw[0])
+            next_cursor = _to_text(claimed_raw[0]) if claimed_raw[0] is not None else "0-0"
             entries = claimed_raw[1] or []
+            deleted_ids = (
+                [_to_text(x) for x in claimed_raw[2] if x is not None]
+                if len(claimed_raw) >= 3 and claimed_raw[2]
+                else []
+            )
+            if deleted_ids:
+                logger.error(
+                    "XAUTOCLAIM detected deleted stream entries still pending in PEL",
+                    extra={
+                        "event": "billing_pel_entries_deleted",
+                        "deleted_ids": [str(x) for x in deleted_ids],
+                    },
+                )
+
             for item in entries:
                 if stop_event is not None and stop_event.is_set():
                     break
-                if not item or len(item) < 2:
+                if not item or len(item) < 2 or item[0] is None:
                     continue
-                stream_id, fields = str(item[0]), item[1]
+                stream_id = _to_text(item[0]).strip()
+                if not stream_id or stream_id == "None":
+                    continue
+                fields = item[1]
                 if fields is None:
-                    # 条目在底层已被删除时直接 XACK 清理 PEL 幽灵项
-                    await self._redis.xack(BILLING_STREAM_KEY, BILLING_GROUP_NAME, stream_id)
+                    if parse_stream_id(stream_id) is not None and stream_id != "0-0":
+                        # 条目在底层已被删除时直接 XACK 清理 PEL 幽灵项
+                        await self._redis.xack(BILLING_STREAM_KEY, BILLING_GROUP_NAME, stream_id)
                     continue
                 outcome = await self.process_entry(stream_id, fields)
                 self._record_outcome(stats, outcome)
 
-            if next_cursor in ("0-0", "0", "") or not entries:
+            if next_cursor in ("0-0", "0", "") or next_cursor == cursor:
                 break
             cursor = next_cursor
 

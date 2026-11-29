@@ -644,3 +644,150 @@ async def test_billing_sink_bigint_underflow_protection_and_batch_reconcile_snap
         assert snapshots[t1].mysql_balance_micros == MYSQL_BIGINT_MIN + 10
         assert snapshots[t2].mysql_balance_micros == 88_000
         assert snapshots[t2].max_recharge_id > 0
+
+
+async def test_reclaim_pending_scans_across_leading_fresh_pel_entries_to_claim_trailing_orphans(
+    m4_storage: tuple[Settings, AsyncEngine, async_sessionmaker[AsyncSession], Redis],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """回归【严重-1】：PEL 前导存在大批量未超期活跃消息（使首轮 XAUTOCLAIM 返回 entries==[] 但
+    next_cursor != '0-0'）以及底层被 XDEL 的 PEL 条目时，单轮 reclaim_pending() 必须跨页扫到底并
+    完整落库尾部超期孤儿消息，同时对 deleted_ids 记录 billing_pel_entries_deleted 错误日志。
+    """
+    settings, _engine, session_factory, redis_client = m4_storage
+    initial_balance = 1_000_000
+    tenant_id = await _create_funded_tenant(
+        session_factory,
+        name="m4-xautoclaim-multipage",
+        initial_balance_micros=initial_balance,
+    )
+
+    # batch_size=2 -> 单次 XAUTOCLAIM COUNT 2 在 Redis 7 内部最多扫描 2 * 10 = 20 条 PEL 记录
+    leading_count = 25
+    trailing_amounts = [3_100, 3_200, 3_300, 3_400, 3_500]
+    leading_ids: list[str] = []
+
+    for idx in range(leading_count):
+        sid = str(
+            await redis_client.xadd(
+                BILLING_STREAM_KEY,
+                _build_stream_payload(
+                    request_id=f"consume:lead-{idx:02d}-{uuid.uuid4().hex[:8]}",
+                    tenant_id=tenant_id,
+                    amount_micros=1_000,
+                ),  # type: ignore[arg-type]
+            )
+        )
+        leading_ids.append(sid)
+
+    deleted_sid = str(
+        await redis_client.xadd(
+            BILLING_STREAM_KEY,
+            _build_stream_payload(
+                request_id=f"consume:xdel-{uuid.uuid4().hex[:8]}",
+                tenant_id=tenant_id,
+                amount_micros=9_999,
+            ),  # type: ignore[arg-type]
+        )
+    )
+
+    trailing_ids: list[str] = []
+    for idx, amt in enumerate(trailing_amounts):
+        sid = str(
+            await redis_client.xadd(
+                BILLING_STREAM_KEY,
+                _build_stream_payload(
+                    request_id=f"consume:tail-{idx:02d}-{uuid.uuid4().hex[:8]}",
+                    tenant_id=tenant_id,
+                    amount_micros=amt,
+                ),  # type: ignore[arg-type]
+            )
+        )
+        trailing_ids.append(sid)
+
+    claim_cfg = Settings(
+        mysql_dsn=settings.mysql_dsn,
+        redis_url=settings.redis_url,
+        billing_stream_batch_size=2,
+        billing_claim_idle_ms=150,
+    )
+    survivor = BillingConsumer(
+        session_factory,
+        redis_client,
+        claim_cfg,
+        consumer_name="survivor-pager",
+    )
+    await survivor.ensure_group()
+
+    # active-worker 拉取前 25 条，crashed-worker 拉取后续 1 + 5 = 6 条（均进入 PEL）
+    pulled_lead: Any = await redis_client.xreadgroup(
+        BILLING_GROUP_NAME,
+        "active-worker",
+        {BILLING_STREAM_KEY: ">"},
+        count=leading_count,
+    )
+    assert len(pulled_lead[0][1]) == leading_count
+
+    pulled_tail: Any = await redis_client.xreadgroup(
+        BILLING_GROUP_NAME,
+        "crashed-worker",
+        {BILLING_STREAM_KEY: ">"},
+        count=1 + len(trailing_amounts),
+    )
+    assert len(pulled_tail[0][1]) == 1 + len(trailing_amounts)
+
+    # 人为 XDEL 位于 PEL 尾段前的 1 条消息，触发 Redis 7 XAUTOCLAIM 三元组 deleted_ids 返回
+    await redis_client.xdel(BILLING_STREAM_KEY, deleted_sid)
+
+    # 等待尾部孤儿消息超过 min_idle=150ms，随后仅刷新前导 25 条活跃消息的空闲时间至 ~0ms
+    await asyncio.sleep(0.22)
+    await redis_client.xclaim(
+        BILLING_STREAM_KEY,
+        BILLING_GROUP_NAME,
+        "active-worker",
+        min_idle_time=0,
+        message_ids=leading_ids,  # type: ignore[arg-type]
+    )
+
+    # 验证首轮 XAUTOCLAIM 确实返回 (non_zero_cursor, [], [])，复现旧代码提前 break 的触发条件
+    probe_raw: Any = await redis_client.xautoclaim(
+        BILLING_STREAM_KEY,
+        BILLING_GROUP_NAME,
+        "probe-Check",
+        min_idle_time=150,
+        start_id="0-0",
+        count=2,
+    )
+    assert str(probe_raw[0]) not in ("0-0", "0", "")
+    assert list(probe_raw[1]) == []
+
+    caplog.set_level(logging.ERROR)
+    stats = await survivor.reclaim_pending()
+    assert stats.fetched == len(trailing_amounts)
+    assert stats.persisted == len(trailing_amounts)
+    assert stats.routed_to_dlq == 0
+
+    # 验证被 XDEL 的 PEL 幽灵消息被 Redis 7 三元组第 3 项捕获并记录告警日志
+    assert any(
+        getattr(rec, "event", None) == "billing_pel_entries_deleted"
+        and deleted_sid in getattr(rec, "deleted_ids", [])
+        for rec in caplog.records
+    )
+
+    # 验证尾部 5 条孤儿消息全部落库并清出 PEL，前导 25 条未超期消息仍留在 active-worker 名下
+    pending_summary = await redis_client.xpending(BILLING_STREAM_KEY, BILLING_GROUP_NAME)
+    assert int(pending_summary["pending"]) == leading_count
+    tail_pending = await redis_client.xpending_range(
+        BILLING_STREAM_KEY,
+        BILLING_GROUP_NAME,
+        min=trailing_ids[0],
+        max=trailing_ids[-1],
+        count=10,
+    )
+    assert tail_pending == []
+
+    async with session_factory() as session:
+        cur_balance = await session.scalar(
+            select(Tenant.balance_micros).where(Tenant.id == tenant_id)
+        )
+    assert cur_balance == initial_balance - sum(trailing_amounts)
