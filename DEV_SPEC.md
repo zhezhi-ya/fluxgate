@@ -389,6 +389,75 @@ fluxgate/                              # 工作区根目录 (H:\Project\后端)
 - **任务 A（鉴权缓存）**：`core/auth/{key_authenticator,auth_cache,invalidation_listener}.py`、`lua/{auth_cache_fill,auth_invalidate}.lua`、`api/admin/{api_keys,tenants}.py` 的失效改造、`main.py`/`api/deps.py` 中与监听任务/鉴权相关的最小改动及对应测试。
 - **任务 B（限流）**：`core/ratelimit/limiter.py`、`lua/{rate_limit,rate_limit_release,rate_limit_renew}.lua`、`core/billing/tokenizer.py`、`api/v1/chat.py` 集成、`core/proxy/stream_proxy.py` 中所需的最小生命周期钩子、`main.py` 中限流器单例的最小改动及对应测试。两任务互不修改对方文件；`main.py` 的冲突由统筹者合并时解决。
 
+### 6.10 M4 契约：预冻结计费 + 异步账务消费 + 对账回收 + 账单游标分页（v1.6 新增，M4 并行开发的唯一依据）
+
+#### 6.10.1 数据面请求全流程与异常回滚边界
+
+- **处理顺序**：`Key 鉴权 → 解析请求体 → 读定价缓存 PricingCache（L1 5s，未命中查库）→ Token 估算 → Limiter.acquire → select_channel（无渠道 404 model_not_found）→ 校验模型必须已配置定价（无定价 503 pricing_not_configured，绝不免费放行未定价模型）→ 解密渠道密钥 → QuotaManager.prefreeze → 同步调用 lease.handoff_to_settlement() → ProxyResponse`。
+- **回滚矩阵**：
+  1. `QuotaManager.prefreeze` 成功**之前**的任何异常（404、503、402 `insufficient_quota`、取消）：未产生 `reservation`，由 `chat.py` 调用 `await lease.release(est_tokens)` 释放并发槽并全额回补 TPM。
+  2. `prefreeze` `EVALSHA` 在途时客户端断开取消：内部用 `asyncio.shield` 包裹并注册回调——若底层实际预冻结成功，立即在后台调用 `settle(actual_cost=0)` 退还全款、释放并发槽并回补 TPM。
+  3. `prefreeze` 成功并完成 `lease.handoff_to_settlement()` **之后**：无论 `ProxyResponse` 构造期还是流式期间正常完成、客户端断连、二次取消、上游首包前失败、首包后断流，均由 `shield` 收尾统一调用 `QuotaManager.settle(...)`（内部执行 `quota_settle.lua`）。
+
+#### 6.10.2 计费公式、冷启动懒加载与充值水位防双倍加款（强约束 3、8）
+
+- **整数向上取整公式（`core/billing/pricing.py`，禁浮点数）**：
+  `calc_token_cost_micros(prompt_tokens, completion_tokens, input_micros_per_1m, output_micros_per_1m) = (prompt_tokens * input_micros_per_1m + completion_tokens * output_micros_per_1m + 999_999) // 1_000_000`（分子为 0 时结果为 0）。
+  - `effective_max_tokens = (body.max_tokens if body.max_tokens is not None else pricing.default_max_tokens) * (body.n or 1)`（与 `Limiter` 对齐）；`max_freeze = calc_token_cost_micros(prompt_est, effective_max_tokens, ...)`。
+  - **结算实际费用（确保余额恒 ≥ 0）**：
+    - 首包前失败（`result.ttft_ms is None and result.status != 200`）：`prompt_tokens = 0, completion_tokens = 0, actual_cost = 0, usage_source = "none"`；
+    - 有上游 `result.usage`：`usage_source = "upstream"`，按官方 `prompt_tokens` / `completion_tokens` 计算，并封顶 `actual_cost = min(raw_cost, max_freeze)`；
+    - 首包已到达或 `status == 200` 但无 `usage`（含客户端中途断连、上游断流、上游省略 usage）：`usage_source = "estimated"`，`prompt_tokens = prompt_est`，`completion_tokens = estimate_text_tokens(result.output_text)`（若 `output_text_len > len(output_text)` 则对截断超出部分补计 `ceil(extra_chars / 3)`），`actual_cost = min(raw_cost, max_freeze)`。
+- **冷启动带锁懒加载（`QuotaManager` + `quota_init_balance.lua`）**：
+  - 当 `quota_prefreeze.lua` 发现 `quota:balance:{tid}` 不存在（返回码 `-1`）时，经进程内 `Singleflight` + Redis 锁 `quota:lock:init:{tid}`（`PX` 取 `auth_fill_lock_ttl_seconds * 1000`）单飞回源：
+    1. 先扫描该租户当前在途 `quota:reservation:*` 求和得 `inflight_sum`，并扫描 `stream:billing_ledger` 中属于该租户的 `(request_id, amount_micros)` 列表；
+    2. 在同一个 MySQL `REPEATABLE READ` 只读事务中读取：`tenants.balance_micros`（不存在则 403/404）、`max_recharge_id = COALESCE(MAX(id), 0) FROM quota_ledgers WHERE tenant_id=:tid AND change_type='RECHARGE'`、以及上述 Stream `request_id` 中已落库 `quota_ledgers` 的集合，求未落库消费和 `unpersisted_stream_sum`；
+    3. 计算 `init_balance = max(0, mysql_balance - unpersisted_stream_sum - inflight_sum)`，调 `quota_init_balance.lua`：仅当 `EXISTS(quota:balance:{tid}) == 0` 时原子写入 `quota:balance:{tid} = init_balance` 与初始化水位 `quota:recharge_watermark:{tid} = max_recharge_id`；随后重试一次 `quota_prefreeze.lua`。
+- **充值同步水位去重（升级 `incrby_if_exists.lua` 与 `balance_sync.py`）**：
+  - `KEYS = [quota:balance:{tid}, quota:recharge_watermark:{tid}, quota:recharge_applied:{ledger_id}]`，`ARGV = [amount_micros, ledger_id, applied_ttl_seconds(600)]`。
+  - 逻辑：若 `EXISTS(KEYS[1]) == 0` 返回 `false`（留给懒加载）；若 `ledger_id <= tonumber(GET(KEYS[2]) or '0')` 返回当前余额（已包含在懒加载/对账快照中，跳过）；若 `SET KEYS[3] '1' NX EX applied_ttl` 失败返回当前余额（已应用过，跳过）；否则 `return INCRBY(KEYS[1], amount_micros)`。既防懒加载并发双倍加款，又支持多笔并发充值乱序到达 Redis！
+
+#### 6.10.3 共享 Redis 数据结构与 Lua 脚本契约（任务 A / B 跨模块精确对齐）
+
+1. **`quota:reservation:{internal_request_id}`**（Hash，安全兜底 `PEXPIRE = max(reservation_ttl_ms * 10, 86_400_000)` 防止早于回收器被 Redis 自动驱逐）：
+   字段固定为字符串：`tenant_id`、`api_key_id`、`model`、`max_freeze`、`est_tokens`（**若 `lease.is_noop` 为真则写 `"0"`**，防止结算/回收凭空多补 TPM）、`tpm_limit`、`created_at_ms`。
+2. **`quota:inflight_zset`**（ZSET，常驻无 TTL）：`member = internal_request_id`（裸 UUID4，与 `conc:tenant:{tid}` 成员一致），`score = now_ms + quota_reservation_ttl_seconds * 1000`。流式续租时同步调用 `quota_renew.lua`（仅当 `reservation` 仍存在时刷新 `inflight_zset` 的 `score`）。
+3. **`quota_prefreeze.lua`**：`KEYS = [quota:balance:{tid}, quota:reservation:{req_id}, quota:inflight_zset]`，`ARGV = [req_id, tenant_id, api_key_id, model, max_freeze, est_tokens, tpm_limit, reservation_ttl_ms, hash_pexpire_ms]`。返回：`{-1, 0}` 表示 `quota:balance:{tid}` 不存在需懒加载；`{0, current_balance}` 表示余额 `< max_freeze`（402）；`{1, remaining_balance}` 表示扣减并登记成功（幂等：若 `reservation` 已存在直接返回 `{1, current_balance}`）。
+4. **`quota_settle.lua`**：`KEYS = [quota:reservation:{req_id}, quota:balance:{tid}, quota:inflight_zset, conc:tenant:{tid}, rl:tpm:{key_id}, stream:billing_ledger, stream:request_logs]`。
+   - **唯一幂等门控**：先读 `KEYS[1]` 的 `max_freeze` 并执行 `DEL KEYS[1]`；若 Key 不存在则立即返回 `{0, 0}`，**零副作用**！
+   - 存在则同一原子脚本内：`ZREM KEYS[3] req_id`；若 `max_freeze - actual_cost > 0` 且 `EXISTS(KEYS[2]) == 1` 则 `INCRBY KEYS[2] (max_freeze - actual_cost)`；`ZREM KEYS[4] req_id`；若 `tpm_refund > 0` 且 `EXISTS(KEYS[5]) == 1` 则按 `HGET KEYS[5] 'cap'`（回退 `tpm_limit`）封顶回补 `'tokens'`；**仅当 `actual_cost > 0` 时**向 `KEYS[6]`（`stream:billing_ledger`，**严禁 `MAXLEN ~`**）`XADD` 账单消息；始终向 `KEYS[7]`（`stream:request_logs`，`MAXLEN ~ 100000`）`XADD` 请求审计消息；返回 `{1, actual_cost}`。
+5. **`stream:billing_ledger` 消息字段（精确契约）**：
+   - `request_id`: `f"consume:{internal_request_id}"`（强约束 1，对应 `quota_ledgers.uk_request_id`）
+   - `tenant_id`: 整数字符串
+   - `api_key_id`: 整数字符串
+   - `model`: 逻辑模型名
+   - `amount_micros`: 正整数字符串（`actual_cost > 0`，`quota_ledgers` 中 `CONSUME` 的 `amount_micros` 存正整数消费额，`balance_after_micros` 为扣减后余额）
+   - `prompt_tokens`, `completion_tokens`: 非负整数字符串
+   - `usage_source`: `"upstream"` | `"estimated"`
+   - `created_at_ms`: Redis `TIME` 毫秒字符串
+6. **`stream:request_logs` 消息字段**：`request_id`（链路 `X-Request-ID`）、`internal_request_id`、`tenant_id`、`api_key_id`、`model`、`channel_id`、`prompt_tokens`、`completion_tokens`、`usage_source`、`cost_micros`、`ttft_ms`（无则 `""`）、`latency_ms`、`is_stream`（`"1"`/`"0"`）、`fallback_count`（`"0"`）、`status_code`、`outcome`、`created_at_ms`。
+
+#### 6.10.4 异步账务消费、对账回收与管理端账单分页
+
+- **`workers/billing_consumer.py`**：
+  - 消费者组固定为 `fluxgate_billing`（`XGROUP CREATE ... 0 MKSTREAM` 幂等初始化）；启动时及每隔 `billing_autoclaim_interval_seconds(30)` 执行 `XAUTOCLAIM`（空闲阈值 `billing_claim_idle_ms(60000)`）接管崩溃 Worker 遗留的 Pending 消息。
+  - **MySQL 事务锁序（强约束 2）**：单条（或按 `tenant_id ASC` 排序的事务内）先查 `quota_ledgers.uk_request_id` 快速跳过已处理消息 → `UPDATE tenants SET balance_micros = balance_micros - :amount WHERE id = :tid`（排他行锁）→ `SELECT balance_micros` → `INSERT quota_ledgers(change_type='CONSUME', amount_micros=:amount, balance_after_micros=...)`。若撞 `uk_request_id` 唯一键冲突：**完整 `ROLLBACK`**（撤销 `UPDATE`）并直接 `XACK`！
+  - **死信与安全裁剪**：字段畸形/租户不存在，或投递次数（`XPENDING` 投递计数 / 本地重试）达到 `billing_max_deliveries(5)` 时，将原始字段连同 `original_stream_id`、`deliveries`、`error_reason`、`failed_at_ms` 写入 `stream:billing_dlq` 并 `XACK` 原消息（打 `ERROR` 结构化日志 `event=billing_dlq_routed`）。定期基于 `XINFO GROUPS` / `XPENDING` 计算安全水位 `min_safe_id`（严格小于所有未 ACK Pending 消息与未投递消息），执行精确 `XTRIM stream:billing_ledger MINID <min_safe_id>`。
+- **`workers/reconciler.py` + `quota_reclaim.lua` + `quota_repair_balance.lua`**：
+  - 使用分布式锁 `quota:lock:reconciler`（`acquire_lock` / `release_lock`，执行期间续租）保证全局单实例运行。
+  - **阶段 1（僵尸预占回收，决策 D5）**：扫描 `quota:inflight_zset` 中 `score <= now_ms` 的超期项，调用 `quota_reclaim.lua`：仅当 `reservation` 存在**且**当前 `inflight_zset` 的 `score <= now_ms`（防刚续租竞态）时，原子 `DEL reservation`、`ZREM inflight_zset`、`ZREM conc:tenant:{tid}`、`INCRBY quota:balance:{tid} max_freeze`（全额退款）、按 `est_tokens` 与桶 `'cap'` 回补 `rl:tpm:{key_id}`，记录告警日志 `event=reconciler_reclaim`。
+  - **阶段 2（1.3 不变式对账与无锁乐观 CAS 修复）**：对活跃租户先采集 Redis 状态指纹 `(balance, inflight_sum, last_stream_id)` 与该租户在 `stream:billing_ledger` 中的消息列表；在单次 MySQL `REPEATABLE READ` 事务中读取 `(mysql_balance, max_recharge_id)` 及已落库的 `request_id` 集合，计算 `expected = max(0, mysql_balance - unpersisted_stream_sum - inflight_sum)`。若与 `balance` 不一致（或 `balance` Key 缺失但租户有余额/流水），调用 `quota_repair_balance.lua`：**仅当 Redis 当前指纹仍与采集时一致**（确保 `[T_a, T_c]` 间无并发预冻结/结算穿插）才原子修正 `quota:balance:{tid} = expected` 并更新 `quota:recharge_watermark:{tid} = max_recharge_id`（指纹变化则跳过本轮重试），输出告警结构化日志 `event=reconciler_drift_repaired`。
+- **`workers/__main__.py`**：`python -m fluxgate.workers` 并发运行 `BillingConsumer` 与 `Reconciler`，支持 `SIGINT`/`SIGTERM` 优雅停机。
+- **新增 M4 Settings（默认同步 `.env.example` / `docker-compose.yml` / `README.md`）**：`billing_stream_batch_size=50`、`billing_block_ms=2000`、`billing_claim_idle_ms=60000`、`billing_autoclaim_interval_seconds=30`、`billing_max_deliveries=5`、`reconciler_interval_seconds=60`。
+- **管理端账单流水游标分页（`api/admin/analytics.py`）**：
+  - 在 `api/admin/__init__.py` 的 `ADMIN_SUBMODULES` 注册 `"analytics"`（挂载 `AdminAPIRoute`）。
+  - 提供 `GET /admin/tenants/{tenant_id}/ledgers`（租户不存在返 404）与 `GET /admin/ledgers`（支持可选查询参数 `tenant_id`、`change_type`、`limit=1..100`、`cursor`），走 `WHERE id < cursor ORDER BY id DESC LIMIT limit + 1`（命中 `idx_tenant_id_id`），返回 `{items, next_cursor, has_more}`。
+
+#### 6.10.5 M4 文件所有权（零重叠并行划分）
+
+- **任务 A（数据面预冻结/结算 + 充值水位 + 管理端账单游标分页）**：`core/billing/{__init__,pricing,quota_manager}.py`、`storage/redis/lua/{incrby_if_exists,quota_init_balance,quota_prefreeze,quota_settle,quota_renew}.lua`、`storage/redis/balance_sync.py`、`api/v1/chat.py`、`api/deps.py`、`main.py`、`api/admin/{__init__,tenants,pricing,analytics}.py`、`api/admin/schemas/analytics.py`、`storage/mysql/repositories/ledgers.py`、`tests/dataplane_support.py` 及对应单元/集成测试。
+- **任务 B（异步账务 Worker + 对账回收 Worker + M4 Worker 配置）**：`workers/{__init__,__main__,billing_consumer,reconciler}.py`、`storage/mysql/repositories/billing_sink.py`、`storage/redis/lua/{quota_reclaim,quota_repair_balance}.lua`、`config.py`、`.env.example`、`docker-compose.yml`、`README.md`、`tests/unit/test_deploy_config_sync.py` 及对应单元/集成测试。两任务文件集合完全正交，互不修改对方文件。
+
 ---
 
 ## 7. 存储层设计
