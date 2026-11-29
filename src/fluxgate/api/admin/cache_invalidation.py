@@ -17,7 +17,13 @@ from fastapi import Request
 
 from fluxgate.api.deps import get_redis
 from fluxgate.config import get_settings
-from fluxgate.core.auth.auth_cache import AuthCache, invalidate_api_key, invalidate_tenant
+from fluxgate.core.auth.auth_cache import (
+    CACHE_INVALIDATE_CHANNEL,
+    AuthCache,
+    invalidate_api_key,
+    invalidate_tenant,
+)
+from fluxgate.core.billing.pricing import PricingCache, build_pricing_invalidation_payload
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +43,11 @@ async def resolve_redis_client(request: Request) -> Any | None:
 def _local_auth_cache(request: Request) -> AuthCache | None:
     cache: object = getattr(request.app.state, "auth_cache", None)
     return cache if isinstance(cache, AuthCache) else None
+
+
+def _local_pricing_cache(request: Request) -> PricingCache | None:
+    cache: object = getattr(request.app.state, "pricing_cache", None)
+    return cache if isinstance(cache, PricingCache) else None
 
 
 def invalidate_local_api_key_l1(request: Request, *, key_hash: str) -> None:
@@ -105,8 +116,38 @@ async def best_effort_invalidate_tenant(request: Request, *, tenant_id: int) -> 
         )
 
 
+async def best_effort_invalidate_pricing(request: Request, *, model_name: str) -> None:
+    """同步淘汰本进程 ``PricingCache`` 并通过 ``channel:cache_invalidate`` 广播定价失效。"""
+    local_pricing = _local_pricing_cache(request)
+    if local_pricing is not None:
+        local_pricing.invalidate_model_l1(model_name)
+
+    try:
+        redis_client = await resolve_redis_client(request)
+        if redis_client is None:
+            logger.warning(
+                "cache invalidation failed: Redis client is not configured (target=pricing "
+                "model_name=%s)",
+                model_name,
+            )
+            return
+        publish_fn = getattr(redis_client, "publish", None)
+        if callable(publish_fn):
+            await publish_fn(
+                CACHE_INVALIDATE_CHANNEL,
+                build_pricing_invalidation_payload(model_name),
+            )
+    except Exception:
+        logger.warning(
+            "cache invalidation failed: target=pricing model_name=%s (L1 TTL bounds staleness)",
+            model_name,
+            exc_info=True,
+        )
+
+
 __all__ = [
     "best_effort_invalidate_api_key",
+    "best_effort_invalidate_pricing",
     "best_effort_invalidate_tenant",
     "invalidate_local_api_key_l1",
     "resolve_redis_client",

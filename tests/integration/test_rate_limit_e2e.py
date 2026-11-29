@@ -426,12 +426,14 @@ async def test_tpm_refund_on_stream_and_non_stream_completion_enables_subsequent
 
 
 async def test_gateway_redis_failure_respects_rate_limit_fail_open(
-    monkeypatch: pytest.MonkeyPatch, _schema: None
+    monkeypatch: pytest.MonkeyPatch, redis_inspector: Redis, _schema: None
 ) -> None:
     dead_port = _free_port()
     dead_redis_url = f"redis://127.0.0.1:{dead_port}/0"
 
-    # 1. rate_limit_fail_open=true -> Redis 不可达时放行 200
+    # 1. rate_limit_fail_open=true：
+    #    - 整机 Redis 不可达时 M4 QuotaManager 仍严格 fail-closed 503（严禁免费放行）；
+    #    - 仅限流/鉴权缓存 Redis 故障、计费 Redis 可用时，Limiter 按 fail_open=true 放行 200。
     async with run_gateway(
         monkeypatch,
         env={
@@ -443,12 +445,19 @@ async def test_gateway_redis_failure_respects_rate_limit_fail_open(
     ) as gw_open:
         headers, _, _ = await _seed(gw_open)
         gw_open.upstream.behavior = Behavior(body=_ok_json_body())
+        r_billing_closed = await gw_open.client.post(
+            "/v1/chat/completions", json=chat_body(max_tokens=32), headers=headers
+        )
+        assert r_billing_closed.status_code == 503
+        assert len(gw_open.upstream.requests) == 0
+
+        gw_open.app.state.quota_manager.redis = redis_inspector
         r_ok = await gw_open.client.post(
             "/v1/chat/completions", json=chat_body(max_tokens=32), headers=headers
         )
         assert r_ok.status_code == 200
 
-    # 2. rate_limit_fail_open=false -> Redis 不可达时返回 503，且不打上游
+    # 2. rate_limit_fail_open=false -> 即使计费 Redis 正常，限流层本身也会返回 503 且不打上游
     async with run_gateway(
         monkeypatch,
         env={
@@ -458,6 +467,7 @@ async def test_gateway_redis_failure_respects_rate_limit_fail_open(
             "RATE_LIMIT_FAIL_OPEN": "false",
         },
     ) as gw_closed:
+        gw_closed.app.state.quota_manager.redis = redis_inspector
         headers_c, _, _ = await _seed(gw_closed)
         gw_closed.upstream.behavior = Behavior(body=_ok_json_body())
         r_503 = await gw_closed.client.post(
@@ -494,9 +504,9 @@ async def _blackhole_tcp_server() -> AsyncIterator[int]:
 
 
 async def test_blackhole_redis_concurrent_requests_fast_fail_open_and_degrade_auth(
-    monkeypatch: pytest.MonkeyPatch, _schema: None
+    monkeypatch: pytest.MonkeyPatch, redis_inspector: Redis, _schema: None
 ) -> None:
-    """TCP 黑洞 Redis 下：首请求触发断路后，数十并发（含冷 Key 直查 MySQL）毫秒级放行不卡池。"""
+    """TCP 黑洞鉴权/限流 Redis 下：首请求触发断路后，数十并发毫秒级降级放行不卡池。"""
     async with _blackhole_tcp_server() as bh_port:
         async with run_gateway(
             monkeypatch,
@@ -508,6 +518,8 @@ async def test_blackhole_redis_concurrent_requests_fast_fail_open_and_degrade_au
                 "RATE_LIMIT_FAIL_OPEN": "true",
             },
         ) as gw:
+            # 隔离黑洞故障至 AuthCache 与 Limiter；M4 计费保持健康 Redis
+            gw.app.state.quota_manager.redis = redis_inspector
             tenant_id = await seed_tenant(gw.settings, concurrency_limit=100)
             keys = [
                 await seed_api_key(gw.settings, tenant_id, rpm_limit=500, tpm_limit=500_000)

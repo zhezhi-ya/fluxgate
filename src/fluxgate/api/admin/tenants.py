@@ -172,9 +172,14 @@ async def recharge_tenant(
         response.status_code = 200
         response.headers["Idempotent-Replayed"] = "true"
     else:
-        # MySQL 事务已提交；Redis 同步为尽力而为（异常仅告警，由 M4 对账补偿）
+        # MySQL 事务已提交；Redis 同步为尽力而为（携带 ledger_id 防懒加载竞态双倍加款，异常仅告警）
         redis_client = await resolve_redis_client(request)
-        await sync_recharge_to_redis(redis_client, tenant_id, result.amount_micros)
+        await sync_recharge_to_redis(
+            redis_client,
+            tenant_id,
+            result.amount_micros,
+            ledger_id=result.ledger_id,
+        )
 
     return RechargeOut(
         ledger_id=result.ledger_id,

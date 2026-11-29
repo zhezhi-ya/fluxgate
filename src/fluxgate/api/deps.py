@@ -23,6 +23,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from fluxgate.config import get_settings
 from fluxgate.core.auth.auth_cache import AuthCache
 from fluxgate.core.auth.key_authenticator import AuthContext, KeyAuthenticator, parse_bearer_token
+from fluxgate.core.billing.pricing import PricingCache
+from fluxgate.core.billing.quota_manager import QuotaManager
 from fluxgate.core.ratelimit.limiter import Limiter
 from fluxgate.errors import ServiceUnavailableError
 from fluxgate.storage.mysql.session import get_sessionmaker
@@ -126,8 +128,36 @@ def get_limiter(request: Request) -> Limiter:
     return limiter
 
 
+def get_pricing_cache(request: Request) -> PricingCache:
+    """返回进程级单例 ``PricingCache``（由 ``lifespan`` 挂载于 ``app.state.pricing_cache``）。"""
+    state = request.app.state
+    pricing_cache: object = getattr(state, "pricing_cache", None)
+    if not isinstance(pricing_cache, PricingCache):
+        pricing_cache = PricingCache(get_settings())
+        state.pricing_cache = pricing_cache
+    return pricing_cache
+
+
+def get_quota_manager(
+    request: Request,
+    session_factory: Annotated[async_sessionmaker[AsyncSession], Depends(get_session_factory)],
+) -> QuotaManager:
+    """返回进程级单例 ``QuotaManager``（由 ``lifespan`` 挂载于 ``app.state.quota_manager``）。"""
+    state = request.app.state
+    quota_manager: object = getattr(state, "quota_manager", None)
+    if not isinstance(quota_manager, QuotaManager):
+        redis_obj: Any = getattr(state, "redis", None)
+        if redis_obj is None:
+            redis_obj = get_redis_client()
+        quota_manager = QuotaManager(redis_obj, session_factory, get_settings())
+        state.quota_manager = quota_manager
+    return quota_manager
+
+
 SessionFactoryDep = Annotated[async_sessionmaker[AsyncSession], Depends(get_session_factory)]
 LimiterDep = Annotated[Limiter, Depends(get_limiter)]
+PricingCacheDep = Annotated[PricingCache, Depends(get_pricing_cache)]
+QuotaManagerDep = Annotated[QuotaManager, Depends(get_quota_manager)]
 UpstreamClientDep = Annotated[httpx.AsyncClient, Depends(get_upstream_client)]
 AuthContextDep = Annotated[AuthContext, Depends(get_auth_context)]
 
@@ -145,6 +175,8 @@ __all__ = [
     "DbSessionDep",
     "LimiterDep",
     "PositiveBigIntPath",
+    "PricingCacheDep",
+    "QuotaManagerDep",
     "RedisDep",
     "SessionFactoryDep",
     "UpstreamClientDep",
@@ -152,6 +184,8 @@ __all__ = [
     "get_db_session",
     "get_key_authenticator",
     "get_limiter",
+    "get_pricing_cache",
+    "get_quota_manager",
     "get_redis",
     "get_session_factory",
     "get_upstream_client",

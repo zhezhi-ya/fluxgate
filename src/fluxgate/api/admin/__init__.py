@@ -1,7 +1,7 @@
-"""控制面管理接口路由聚合器 /admin/*（对应 DEV_SPEC 第 6.6、6.6.1 章）。
+"""控制面管理接口路由聚合器 /admin/*（对应 DEV_SPEC 第 6.6、6.6.1、6.10.4 章）。
 
 聚合规则：
-1. 按固定子模块列表 ``("auth", "tenants", "api_keys", "channels", "pricing")`` 动态探测；
+1. 按固定子模块列表 ``("tenants", "api_keys", "channels", "pricing", "analytics")`` 动态探测；
    仅在子模块本身不存在时跳过，绝不吞掉已存在模块内部的真实 ``ImportError``。
 2. 管理员鉴权依赖由 ``fluxgate.api.admin.auth.require_admin`` 提供，聚合时统一附加
    ``dependencies=[Depends(require_admin)]``。
@@ -19,7 +19,7 @@ from fastapi import APIRouter, Depends
 
 from fluxgate.errors import AuthenticationError
 
-ADMIN_SUBMODULES: tuple[str, ...] = ("tenants", "api_keys", "channels", "pricing")
+ADMIN_SUBMODULES: tuple[str, ...] = ("tenants", "api_keys", "channels", "pricing", "analytics")
 _ALL_HTTP_METHODS: list[str] = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"]
 
 

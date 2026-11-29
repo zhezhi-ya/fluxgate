@@ -18,13 +18,27 @@ from typing import Any
 import uvicorn
 from cryptography.fernet import Fernet
 from sqlalchemy import insert
+from sqlalchemy.dialects.mysql import insert as mysql_insert
 from starlette.types import ASGIApp
 
 from fluxgate.config import Settings
 from fluxgate.core.auth.key_hasher import generate_api_key
 from fluxgate.core.crypto import encrypt_secret
-from fluxgate.storage.mysql.models import ApiKey, ChannelModel, Tenant, UpstreamChannel
+from fluxgate.storage.mysql.models import (
+    ApiKey,
+    ChannelModel,
+    ModelPricing,
+    Tenant,
+    UpstreamChannel,
+    utcnow,
+)
+from fluxgate.storage.mysql.repositories.pricings import PricingRepository
 from fluxgate.storage.mysql.session import close_mysql, create_mysql_engine, create_sessionmaker
+
+DEFAULT_TEST_TENANT_BALANCE_MICROS = 100_000_000
+DEFAULT_TEST_INPUT_MICROS_PER_1M = 100_000
+DEFAULT_TEST_OUTPUT_MICROS_PER_1M = 200_000
+DEFAULT_TEST_MAX_TOKENS = 1024
 
 # --------------------------------------------------------------------------- SSE 辅助
 
@@ -425,17 +439,42 @@ async def seed_tenant(
     status: str = "active",
     name: str = "dp-tenant",
     concurrency_limit: int | None = None,
+    balance_micros: int = DEFAULT_TEST_TENANT_BALANCE_MICROS,
 ) -> int:
     engine = create_mysql_engine(settings)
     sessionmaker = create_sessionmaker(engine)
     try:
         async with sessionmaker() as session:
-            tenant = Tenant(name=name, status=status)
+            tenant = Tenant(name=name, status=status, balance_micros=balance_micros)
             if concurrency_limit is not None:
                 tenant.concurrency_limit = concurrency_limit
             session.add(tenant)
             await session.commit()
             return tenant.id
+    finally:
+        await close_mysql(engine)
+
+
+async def seed_pricing(
+    settings: Settings,
+    *,
+    model_name: str = "gpt-x",
+    input_micros_per_1m: int = DEFAULT_TEST_INPUT_MICROS_PER_1M,
+    output_micros_per_1m: int = DEFAULT_TEST_OUTPUT_MICROS_PER_1M,
+    default_max_tokens: int = DEFAULT_TEST_MAX_TOKENS,
+) -> int:
+    engine = create_mysql_engine(settings)
+    sessionmaker = create_sessionmaker(engine)
+    try:
+        async with sessionmaker() as session:
+            pricing = await PricingRepository(session).upsert(
+                model_name=model_name,
+                input_micros_per_1m=input_micros_per_1m,
+                output_micros_per_1m=output_micros_per_1m,
+                default_max_tokens=default_max_tokens,
+            )
+            await session.commit()
+            return pricing.id
     finally:
         await close_mysql(engine)
 
@@ -484,6 +523,7 @@ async def seed_channel(
     timeout_ms: int = 5000,
     name: str = "dp-channel",
     api_key_enc: str | None = None,
+    seed_default_pricing: bool = True,
 ) -> int:
     engine = create_mysql_engine(settings)
     sessionmaker = create_sessionmaker(engine)
@@ -515,6 +555,27 @@ async def seed_channel(
                         for logical, upstream in mappings
                     ],
                 )
+                if seed_default_pricing:
+                    now = utcnow()
+                    unique_logical = list(dict.fromkeys(logical for logical, _ in mappings))
+                    ignore_stmt = (
+                        mysql_insert(ModelPricing)
+                        .prefix_with("IGNORE")
+                        .values(
+                            [
+                                {
+                                    "model_name": logical_model,
+                                    "input_micros_per_1m": DEFAULT_TEST_INPUT_MICROS_PER_1M,
+                                    "output_micros_per_1m": DEFAULT_TEST_OUTPUT_MICROS_PER_1M,
+                                    "default_max_tokens": DEFAULT_TEST_MAX_TOKENS,
+                                    "created_at": now,
+                                    "updated_at": now,
+                                }
+                                for logical_model in unique_logical
+                            ]
+                        )
+                    )
+                    await session.execute(ignore_stmt)
             await session.commit()
             return channel.id
     finally:
