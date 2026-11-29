@@ -503,7 +503,7 @@ fluxgate/                              # 工作区根目录 (H:\Project\后端)
 
 ## 11. 多 Agent 协作与交付规范
 
-**角色**：统筹者（Claude Sonnet 5.5，仅负责规划/监督/验收，**不直接写业务代码**）+ 子 Agent（实现/测试/评审）。可用子 Agent 模型：`Gemini 4 Carbon`、`Orchestrator (Carbon)`、`GPT-6.2 Sol`、`GPT-6.2 Astra`。
+**角色**：统筹者（`Gemini 4 Carbon`，仅负责规划/监督/验收，**不直接写业务代码**；原由 Claude Sonnet 5.5 担任，因额度受限自 M3 起交接给 `Gemini 4 Carbon`）+ 子 Agent（实现/测试/评审）。可用子 Agent 模型：`Gemini 4 Carbon`、`Orchestrator (Carbon)`、`GPT-6.2 Sol`、`GPT-6.2 Astra`。
 
 **工作流**：
 1. 统筹者将里程碑拆成**边界清晰、可独立验收**的任务卡（目标 / 输入契约 / 输出文件 / 验收命令 / 禁止改动范围）。
@@ -532,7 +532,7 @@ fluxgate/                              # 工作区根目录 (H:\Project\后端)
 | D6 ✅ | 版本管理与并行开发 | `git init`；子 Agent 并行写代码各用独立 worktree/分支，统筹者负责合并与验收；过程推送 GitHub（`H:\Git` 为本机 Git 目录；推送时如需登录/远程仓库地址再向负责人索取） |
 | D7 ✅ | 项目命名 | 沿用 **FluxGate**（未提出异议） |
 | D8 ✅ | 可选 M7（与 RAG-MCP 联调） | 纳入，作为最后一个里程碑 |
-| D9 ✅ | 子 Agent 分工（负责人 GPT 额度有限，由统筹者自主调度） | **Claude Sonnet 5.5（子 Agent）**：并发/资金/Lua 等高风险核心实现；**GPT-6.2 Astra**：测试与对抗性验证（低/中推理强度，节省额度）；**Gemini 4 Carbon**：CRUD/控制面/脚手架；**Orchestrator (Carbon)**：跨模块评审；**GPT-6.2 Sol**：仅在 Sonnet 与 Orchestrator 无法解决的疑难/资金一致性终审时少量调用 |
+| D9 ✅ | 子 Agent 分工（负责人 GPT 与 Sonnet 额度均有限，由统筹者自主调度） | **修订（2026-11-29 负责人确认）**：因 Claude Sonnet 5.5 额度紧张，原交由 Sonnet 的统筹及并发/资金/Lua 高风险核心实现任务全面交接给 **`Gemini 4 Carbon`**；**GPT-6.2 Astra**：测试与对抗性验证（低/中推理强度，节省额度）；**Orchestrator (Carbon)**：跨模块只读评审（与实现模型分离）；**GPT-6.2 Sol**：仅在 Gemini 与 Orchestrator 无法解决的疑难/资金一致性终审时少量调用 |
 | D10 ✅ | 推进节奏 | **每个里程碑结束向负责人汇报（含测试证据），确认后再进入下一个** |
 
 ---
