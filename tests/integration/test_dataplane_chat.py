@@ -36,8 +36,9 @@ TOKENS = ["Hel", "lo", " 你", "好", "!"]
 
 
 async def _setup(gw: Gateway, **channel_kwargs: Any) -> tuple[dict[str, str], int, int]:
-    tenant = await seed_tenant(gw.settings)
-    key = await seed_api_key(gw.settings, tenant)
+    # M3：放宽默认限额以保证 M2 大并发/大上下文用例聚焦原主题；限流见 test_rate_limit_e2e.py
+    tenant = await seed_tenant(gw.settings, concurrency_limit=10_000)
+    key = await seed_api_key(gw.settings, tenant, rpm_limit=1_000_000, tpm_limit=1_000_000_000)
     channel = await seed_channel(
         gw.settings,
         base_url=channel_kwargs.pop("base_url", gw.upstream.base_url),

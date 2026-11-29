@@ -9,7 +9,7 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from redis.asyncio import ConnectionPool, Redis
+from redis.asyncio import BlockingConnectionPool, ConnectionPool, Redis
 
 from fluxgate.config import Settings, get_settings
 
@@ -17,11 +17,17 @@ _redis_client: Redis | None = None
 
 
 def create_redis_pool(settings: Settings | None = None) -> ConnectionPool:
-    """根据配置创建启用 UTF-8 字符串自动解码（decode_responses=True）的 Redis 连接池。"""
+    """根据配置创建启用 UTF-8 字符串自动解码（decode_responses=True）的 Redis 连接池。
+
+    使用 ``BlockingConnectionPool``（``ConnectionPool`` 子类）：连接池满时协程排队等待归还连接
+    （至多 ``redis_socket_timeout`` 秒），避免突发高并发（如 > ``redis_max_connections`` 并发请求）
+    立刻抛出 ``MaxConnectionsError`` 而误触发限流 ``fail-open`` 旁路或无谓的 503。
+    """
     cfg = settings if settings is not None else get_settings()
-    return ConnectionPool.from_url(
+    return BlockingConnectionPool.from_url(
         cfg.redis_url,
         max_connections=cfg.redis_max_connections,
+        timeout=cfg.redis_socket_timeout,
         socket_timeout=cfg.redis_socket_timeout,
         socket_connect_timeout=cfg.redis_socket_connect_timeout,
         decode_responses=True,

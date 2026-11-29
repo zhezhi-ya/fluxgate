@@ -59,7 +59,12 @@ async def stack(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Stack]:
             ) as admin,
             httpx.AsyncClient(base_url=upstream) as mock,
         ):
-            tenant = (await admin.post("/admin/tenants", json={"name": "sdk"})).raise_for_status()
+            # M3：放宽默认限额（并发 10 / RPM 60 / TPM 10 万），避免 50/200 并发 SDK 流被限流拦截
+            tenant = (
+                await admin.post(
+                    "/admin/tenants", json={"name": "sdk", "concurrency_limit": 10_000}
+                )
+            ).raise_for_status()
             path = f"/admin/tenants/{tenant.json()['id']}"
             (
                 await admin.post(
@@ -69,7 +74,12 @@ async def stack(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Stack]:
                 )
             ).raise_for_status()
             key = (
-                (await admin.post(path + "/api-keys", json={"name": "sdk"}))
+                (
+                    await admin.post(
+                        path + "/api-keys",
+                        json={"name": "sdk", "rpm_limit": 1_000_000, "tpm_limit": 1_000_000_000},
+                    )
+                )
                 .raise_for_status()
                 .json()["key"]
             )

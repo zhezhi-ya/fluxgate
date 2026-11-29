@@ -6,7 +6,7 @@
 """
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
@@ -42,14 +42,22 @@ class Gateway:
     client: httpx.AsyncClient
     upstream: FakeUpstream
     logs: LogCollector = field(default_factory=LogCollector)
+    fernet_key: str = ""
 
 
 @asynccontextmanager
 async def run_gateway(
-    monkeypatch: pytest.MonkeyPatch, *, allow_private: bool = True
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    allow_private: bool = True,
+    env: Mapping[str, str] | None = None,
+    fernet_key: str | None = None,
 ) -> AsyncIterator[Gateway]:
+    fernet = fernet_key or new_fernet_key()
     monkeypatch.setenv("ADMIN_BOOTSTRAP_TOKEN", ADMIN_TOKEN)
-    monkeypatch.setenv("FERNET_KEY", new_fernet_key())
+    monkeypatch.setenv("FERNET_KEY", fernet)
+    for name, value in (env or {}).items():
+        monkeypatch.setenv(name, value)
     monkeypatch.setenv("ALLOW_PRIVATE_UPSTREAM_URLS", "true" if allow_private else "false")
     get_settings.cache_clear()
     settings = get_settings()
@@ -67,7 +75,7 @@ async def run_gateway(
                 limits=httpx.Limits(max_connections=400),
             )
             try:
-                yield Gateway(settings, app, url, client, upstream, collector)
+                yield Gateway(settings, app, url, client, upstream, collector, fernet)
             finally:
                 await client.aclose()
     finally:

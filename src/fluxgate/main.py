@@ -1,5 +1,7 @@
 """FastAPI 应用入口与连接池生命周期管理（对应 DEV_SPEC 第 3、5 章；探针见 ``api/ops.py``）。"""
 
+import asyncio
+import contextlib
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -18,8 +20,10 @@ from fluxgate.api.ops import router as ops_router
 from fluxgate.api.v1 import router as v1_router
 from fluxgate.config import get_settings
 from fluxgate.core.auth.key_authenticator import KeyAuthenticator
+from fluxgate.core.billing.tokenizer import warm_up_tokenizer
 from fluxgate.core.proxy.safe_network import create_upstream_client
 from fluxgate.core.proxy.stream_proxy import DEFAULT_DRAIN_TIMEOUT_S, drain_background_tasks
+from fluxgate.core.ratelimit.limiter import Limiter
 from fluxgate.logging import setup_logging
 from fluxgate.storage.mysql.session import close_mysql, init_mysql
 from fluxgate.storage.redis.client import close_redis, init_redis
@@ -42,12 +46,20 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     application.state.upstream_client = upstream_client
     # 进程级单例：M3 的 L1 缓存/Singleflight/失效监听挂在它上面，不能每请求新建
     application.state.key_authenticator = KeyAuthenticator(mysql_sessionmaker)
+    # 进程级单例：M3 多维原子限流器
+    limiter = Limiter(redis_client, settings)
+    application.state.limiter = limiter
+    tokenizer_warmup = asyncio.create_task(warm_up_tokenizer(timeout=None))
 
     try:
         yield
     finally:
-        # 先排空在途收尾任务（关闭上游 + 记录结果/结算回调），再关闭它们依赖的连接池
+        tokenizer_warmup.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await tokenizer_warmup
+        # 先排空在途收尾任务（关闭上游 + 记录结果/结算回调/释放限流租约），再关闭它们依赖的连接池
         await drain_background_tasks(DEFAULT_DRAIN_TIMEOUT_S)
+        await limiter.aclose()
         await upstream_client.aclose()
         await close_redis(redis_client)
         await close_mysql(mysql_engine)
