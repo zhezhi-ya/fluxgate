@@ -26,12 +26,14 @@ BUSINESS_TABLES: tuple[str, ...] = (
     "tenants",
 )
 
-# 集成测试会写入的 Redis Key 前缀（见 DEV_SPEC 6.9 / 7.2）
+# 集成测试会写入的 Redis Key 前缀（见 DEV_SPEC 6.9 / 6.11 / 7.2）
 REDIS_TEST_PREFIXES: tuple[str, ...] = (
     "auth:",
     "rl:",
     "conc:",
     "quota:",
+    "cb:",
+    "metrics:",
     "stream:",
     "channel:",
     "test:",

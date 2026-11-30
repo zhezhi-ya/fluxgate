@@ -1,4 +1,4 @@
-"""应用全局配置模块，统一从环境变量或 .env 加载（对应 DEV_SPEC 第 5、6.6.1、8 章）。"""
+"""应用全局配置模块，统一从环境变量或 .env 加载（对应 DEV_SPEC 第 5、6.6.1、6.11.5、8 章）。"""
 
 import base64
 import binascii
@@ -29,6 +29,17 @@ MAX_BILLING_BLOCK_MS = 60_000
 MIN_BILLING_CLAIM_IDLE_MS = 100
 MAX_BILLING_CLAIM_IDLE_MS = 3_600_000
 MAX_BILLING_DELIVERIES = 100
+
+# M5 加权路由、分布式三态熔断与请求日志异步批写 Worker 参数边界（见 DEV_SPEC 6.11.5）
+MAX_CB_FAILURE_THRESHOLD = 10_000
+MAX_ROUTER_RETRIES = 10
+MAX_ROUTER_FAILOVER_TIMEOUT_SECONDS = 3600.0
+MAX_LOG_WRITER_BATCH_SIZE = 2000
+MIN_LOG_WRITER_FLUSH_INTERVAL_MS = 50
+MAX_LOG_WRITER_FLUSH_INTERVAL_MS = 60_000
+MIN_LOG_WRITER_CLAIM_IDLE_MS = 100
+MAX_LOG_WRITER_CLAIM_IDLE_MS = 3_600_000
+MAX_LOG_WRITER_DELIVERIES = 100
 
 
 def _is_placeholder_secret(value: str) -> bool:
@@ -328,6 +339,68 @@ class Settings(BaseSettings):
         description="对账与僵尸预占回收器定时执行的周期（秒）",
     )
 
+    # M5 加权路由、分布式三态熔断与请求日志异步批写配置（对应 DEV_SPEC 第 6.11.5 章）
+    cb_window_seconds: int = Field(
+        default=60,
+        ge=1,
+        le=MAX_TTL_SECONDS,
+        description="分布式三态熔断器 CLOSED 态失败计数滑动窗口时长（秒）",
+    )
+    cb_failure_threshold: int = Field(
+        default=5,
+        ge=1,
+        le=MAX_CB_FAILURE_THRESHOLD,
+        description="分布式三态熔断器滑动窗口内触发 OPEN 熔断的失败次数阈值",
+    )
+    cb_open_cooldown_seconds: int = Field(
+        default=30,
+        ge=1,
+        le=MAX_TTL_SECONDS,
+        description="分布式三态熔断器 OPEN 态冷却时长（秒），到期后转入 HALF_OPEN 单探测",
+    )
+    router_max_retries: int = Field(
+        default=2,
+        ge=0,
+        le=MAX_ROUTER_RETRIES,
+        description="首包前跨渠道故障转移最大重试次数（0 表示禁用故障转移重试）",
+    )
+    router_failover_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        le=MAX_ROUTER_FAILOVER_TIMEOUT_SECONDS,
+        description="单次请求首包前跨渠道故障转移总超时预算（秒）",
+    )
+    log_writer_batch_size: int = Field(
+        default=200,
+        ge=1,
+        le=MAX_LOG_WRITER_BATCH_SIZE,
+        description="请求日志批写 Worker 单批攒批条数上限",
+    )
+    log_writer_flush_interval_ms: int = Field(
+        default=1000,
+        ge=MIN_LOG_WRITER_FLUSH_INTERVAL_MS,
+        le=MAX_LOG_WRITER_FLUSH_INTERVAL_MS,
+        description="请求日志批写 Worker 内存缓冲最大等待刷盘间隔（毫秒）",
+    )
+    log_writer_claim_idle_ms: int = Field(
+        default=60000,
+        ge=MIN_LOG_WRITER_CLAIM_IDLE_MS,
+        le=MAX_LOG_WRITER_CLAIM_IDLE_MS,
+        description="请求日志 Pending 消息可被 XAUTOCLAIM 接管的最小空闲时间（毫秒）",
+    )
+    log_writer_autoclaim_interval_seconds: int = Field(
+        default=30,
+        ge=1,
+        le=MAX_TTL_SECONDS,
+        description="请求日志批写 Worker 运行期定期执行 XAUTOCLAIM 扫描的间隔（秒）",
+    )
+    log_writer_max_deliveries: int = Field(
+        default=3,
+        ge=1,
+        le=MAX_LOG_WRITER_DELIVERIES,
+        description="请求日志批次最大投递/重试次数，超过上限则告警丢弃并 XACK",
+    )
+
     @model_validator(mode="before")
     @classmethod
     def _default_allow_private_upstream_urls(cls, data: object) -> object:
@@ -370,12 +443,37 @@ class Settings(BaseSettings):
         "billing_autoclaim_interval_seconds",
         "billing_max_deliveries",
         "reconciler_interval_seconds",
+        "cb_window_seconds",
+        "cb_failure_threshold",
+        "cb_open_cooldown_seconds",
+        "router_max_retries",
+        "log_writer_batch_size",
+        "log_writer_flush_interval_ms",
+        "log_writer_claim_idle_ms",
+        "log_writer_autoclaim_interval_seconds",
+        "log_writer_max_deliveries",
         mode="before",
     )
     @classmethod
     def _reject_bool_for_int_fields(cls, value: object) -> object:
         if isinstance(value, bool):
             raise ValueError("Input should be a valid integer, not a boolean")
+        return value
+
+    @field_validator(
+        "redis_socket_timeout",
+        "redis_socket_connect_timeout",
+        "upstream_keepalive_expiry_seconds",
+        "upstream_pool_timeout_seconds",
+        "upstream_stream_read_timeout_seconds",
+        "upstream_client_write_timeout_seconds",
+        "router_failover_timeout_seconds",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_for_float_fields(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("Input should be a valid number, not a boolean")
         return value
 
     @model_validator(mode="after")

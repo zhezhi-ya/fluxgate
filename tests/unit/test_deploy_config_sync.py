@@ -47,6 +47,21 @@ EXPECTED_M4_BILLING_WORKER_FIELDS = {
     "billing_max_deliveries",
     "reconciler_interval_seconds",
 }
+M5_ROUTER_AND_LOG_WRITER_FIELDS = sorted(
+    name for name in Settings.model_fields if name.startswith(("cb_", "router_", "log_writer_"))
+)
+EXPECTED_M5_ROUTER_AND_LOG_WRITER_FIELDS = {
+    "cb_window_seconds",
+    "cb_failure_threshold",
+    "cb_open_cooldown_seconds",
+    "router_max_retries",
+    "router_failover_timeout_seconds",
+    "log_writer_batch_size",
+    "log_writer_flush_interval_ms",
+    "log_writer_claim_idle_ms",
+    "log_writer_autoclaim_interval_seconds",
+    "log_writer_max_deliveries",
+}
 COMPOSE_DEFAULT = re.compile(r"^\$\{(?P<name>[A-Z0-9_]+):-(?P<default>[^}]*)\}$")
 
 
@@ -204,3 +219,42 @@ def test_readme_documents_m4_dataplane_billing_errors_and_ledger_endpoints() -> 
         "`GET /admin/ledgers`",
     ):
         assert expected_token in readme, f"Missing {expected_token} in README.md"
+
+
+def test_m5_router_and_log_writer_field_list_matches_spec_6_11_5() -> None:
+    assert len(M5_ROUTER_AND_LOG_WRITER_FIELDS) == 10
+    assert set(M5_ROUTER_AND_LOG_WRITER_FIELDS) == EXPECTED_M5_ROUTER_AND_LOG_WRITER_FIELDS
+
+
+@pytest.mark.parametrize("field", M5_ROUTER_AND_LOG_WRITER_FIELDS)
+def test_env_example_has_every_m5_setting_with_the_code_default(field: str) -> None:
+    env_name = field.upper()
+    values = _env_example()
+    assert env_name in values, f"{env_name} missing from .env.example"
+    _assert_raw_matches_default(values[env_name], Settings.model_fields[field].default)
+
+
+@pytest.mark.parametrize("service_name", ["gateway", "workers"])
+@pytest.mark.parametrize("field", M5_ROUTER_AND_LOG_WRITER_FIELDS)
+def test_compose_app_services_pass_every_m5_setting_with_the_code_default(
+    service_name: str,
+    field: str,
+) -> None:
+    env_name = field.upper()
+    environment = _gateway_environment() if service_name == "gateway" else _workers_environment()
+    assert env_name in environment, f"{env_name} missing from docker-compose {service_name}"
+    match = COMPOSE_DEFAULT.match(str(environment[env_name]))
+    assert match is not None and match["name"] == env_name
+    _assert_raw_matches_default(match["default"], Settings.model_fields[field].default)
+
+
+@pytest.mark.parametrize("field", M5_ROUTER_AND_LOG_WRITER_FIELDS)
+def test_readme_documents_every_m5_setting(field: str) -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert f"`{field.upper()}`" in readme
+
+
+def test_readme_documents_m5_redis_test_prefixes() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "`cb:`" in readme
+    assert "`metrics:`" in readme

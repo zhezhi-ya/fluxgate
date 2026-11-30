@@ -332,6 +332,23 @@ docker compose --profile app up -d --wait workers
 
 以上变量均已同步写入 `.env.example` 与 `docker-compose.yml` 的 `gateway` / `workers` 环境。
 
+### 7. 加权路由、分布式三态熔断与请求日志批写配置（M5）
+
+| 环境变量 | 默认 | 说明 |
+| :--- | :--- | :--- |
+| `CB_WINDOW_SECONDS` | `60` | 分布式三态熔断器 `CLOSED` 态失败计数滑动窗口时长（秒） |
+| `CB_FAILURE_THRESHOLD` | `5` | 滑动窗口内触发 `OPEN` 熔断的失败次数阈值（`1..10000`） |
+| `CB_OPEN_COOLDOWN_SECONDS` | `30` | 熔断器 `OPEN` 态冷却时长（秒），到期后进入 `HALF_OPEN` 单探测 |
+| `ROUTER_MAX_RETRIES` | `2` | 首包前跨渠道故障转移最大重试次数（`0..10`，`0` 表示禁用故障转移重试） |
+| `ROUTER_FAILOVER_TIMEOUT_SECONDS` | `30.0` | 单次请求首包前跨渠道故障转移总超时预算（秒，`>0` 且 `<=3600.0`） |
+| `LOG_WRITER_BATCH_SIZE` | `200` | 请求日志批写 Worker 单批攒批条数上限（`1..2000`） |
+| `LOG_WRITER_FLUSH_INTERVAL_MS` | `1000` | 请求日志批写 Worker 内存缓冲最大刷盘间隔（毫秒，`50..60000`） |
+| `LOG_WRITER_CLAIM_IDLE_MS` | `60000` | 请求日志 Pending 消息允许被 `XAUTOCLAIM` 接管的最小空闲毫秒数（`100..3600000`） |
+| `LOG_WRITER_AUTOCLAIM_INTERVAL_SECONDS` | `30` | 请求日志批写 Worker 运行期定期执行 `XAUTOCLAIM` 的间隔（秒） |
+| `LOG_WRITER_MAX_DELIVERIES` | `3` | 请求日志批次最大投递/重试次数（`1..100`），超过后告警丢弃并 `XACK` |
+
+以上变量均已同步写入 `.env.example` 与 `docker-compose.yml` 的 `gateway` / `workers` 环境（完整功能说明在 M5 后续章节展开）。
+
 ---
 
 ## 代码检查与测试
@@ -353,7 +370,7 @@ pytest -m "not integration and not e2e"
 pytest -m "integration or e2e"
 ```
 
-> **集成测试约定**：会话开始时自动 `alembic upgrade head`，用例间只按表 `DELETE` 业务数据、只清理测试使用的 Redis Key 前缀（`auth:`/`rl:`/`conc:`/`quota:`/`stream:`/`channel:`/`test:`，不执行 `flushdb`），**不会**在结束时 `downgrade base`——跑完后本地库仍在 head 可直接启动网关；仅 `test_storage_and_migrations.py` 的迁移专项测试会回退/重建，并在结束后恢复到 head。连接串取自 `MYSQL_DSN` / `REDIS_URL`（CI 的 `integration` 作业使用 `services` 启动的 `mysql:8.0` 与 `redis:7`）。
+> **集成测试约定**：会话开始时自动 `alembic upgrade head`，用例间只按表 `DELETE` 业务数据、只清理测试使用的 Redis Key 前缀（`auth:`/`rl:`/`conc:`/`quota:`/`cb:`/`metrics:`/`stream:`/`channel:`/`test:`，不执行 `flushdb`），**不会**在结束时 `downgrade base`——跑完后本地库仍在 head 可直接启动网关；仅 `test_storage_and_migrations.py` 的迁移专项测试会回退/重建，并在结束后恢复到 head。连接串取自 `MYSQL_DSN` / `REDIS_URL`（CI 的 `integration` 作业使用 `services` 启动的 `mysql:8.0` 与 `redis:7`）。
 
 ---
 
