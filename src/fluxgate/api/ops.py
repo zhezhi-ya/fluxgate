@@ -1,17 +1,17 @@
-"""运维探针路由：``/healthz`` 存活探针与 ``/readyz`` 就绪探针（对应 DEV_SPEC 第 5、6.5 章）。
-
-M5 的 ``/metrics`` 也将放在本模块。
+"""运维探针路由：``/healthz`` 存活探针、``/readyz`` 就绪探针与 ``/metrics`` 指标暴露
+（对应 DEV_SPEC 第 5、6.5、6.11.4 章）。
 """
 
 import inspect
 import logging
 
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from redis.asyncio import Redis
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from fluxgate.core.observability.metrics import render_prometheus_metrics, scrape_redis_metrics
 from fluxgate.errors import build_error_payload
 
 logger = logging.getLogger(__name__)
@@ -69,6 +69,17 @@ async def readyz(request: Request) -> JSONResponse:
             "checks": checks,
         },
     )
+
+
+async def metrics(request: Request) -> Response:
+    """Prometheus 指标端点（无需鉴权；Redis 故障时置 ``fluxgate_redis_scrape_up=0`` 返 200）。"""
+    redis_client: object = getattr(request.app.state, "redis", None)
+    await scrape_redis_metrics(redis_client, timeout_s=1.0)
+    payload, content_type = render_prometheus_metrics()
+    return Response(content=payload, media_type=content_type)
+
+
+router.add_route("/metrics", metrics, methods=["GET"], include_in_schema=False)
 
 
 __all__ = ["router"]

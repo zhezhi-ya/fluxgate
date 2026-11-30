@@ -1,4 +1,4 @@
-"""FastAPI 应用入口与连接池生命周期管理（对应 DEV_SPEC 第 3、5 章；探针见 ``api/ops.py``）。"""
+"""FastAPI 应用入口与连接池生命周期管理（DEV_SPEC 第 3、5、6.11 章；探针见 ``api/ops.py``）。"""
 
 import asyncio
 import contextlib
@@ -12,6 +12,7 @@ from redis.asyncio import Redis
 
 from fluxgate.api.admin import router as admin_router
 from fluxgate.api.middlewares import (
+    MetricsMiddleware,
     RequestBodyLimitMiddleware,
     TraceMiddleware,
     UnhandledErrorMiddleware,
@@ -30,6 +31,7 @@ from fluxgate.core.billing.tokenizer import warm_up_tokenizer
 from fluxgate.core.proxy.safe_network import create_upstream_client
 from fluxgate.core.proxy.stream_proxy import DEFAULT_DRAIN_TIMEOUT_S, drain_background_tasks
 from fluxgate.core.ratelimit.limiter import Limiter
+from fluxgate.core.router.circuit_breaker import CircuitBreaker
 from fluxgate.logging import setup_logging
 from fluxgate.storage.mysql.session import close_mysql, init_mysql
 from fluxgate.storage.redis.client import close_redis, create_redis_client, init_redis
@@ -76,11 +78,13 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     application.state.invalidation_listener = invalidation_listener
     if hasattr(listener_redis, "pubsub"):
         invalidation_listener.start()
-    # 进程级单例：M3 多维原子限流器 + M4 额度预冻结/结算管理器 + 分词器后台预热
+    # 进程级单例：M3 多维限流器 + M4 额度预冻结/结算管理器 + M5 分布式三态熔断器 + 分词器后台预热
     limiter = Limiter(redis_client, settings)
     quota_manager = QuotaManager(redis_client, mysql_sessionmaker, settings)
+    circuit_breaker = CircuitBreaker(redis_client, settings)
     application.state.limiter = limiter
     application.state.quota_manager = quota_manager
+    application.state.circuit_breaker = circuit_breaker
     tokenizer_warmup = asyncio.create_task(warm_up_tokenizer(timeout=None))
 
     try:
@@ -89,11 +93,12 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         tokenizer_warmup.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await tokenizer_warmup
-        # 先取消 Pub/Sub 监听任务并清理在途回源，随后排空流式收尾、计费结算与限流释放任务，最后关池
+        # 先取消 Pub/Sub 监听任务并清理在途回源，随后排空流式收尾、熔断、结算与限流任务，最后关池
         await invalidation_listener.stop()
         await auth_cache.aclose()
         await pricing_cache.aclose()
         await drain_background_tasks(DEFAULT_DRAIN_TIMEOUT_S)
+        await circuit_breaker.aclose()
         await quota_manager.aclose()
         await limiter.aclose()
         await upstream_client.aclose()
@@ -129,6 +134,8 @@ def create_app() -> FastAPI:
     )
     application.add_middleware(AdminAuditMiddleware)
     application.add_middleware(TraceMiddleware)
+    # 最外层 Prometheus HTTP 监控中间件（捕获 401/413/422/429/500 全部状态码，路由模板低基数）
+    application.add_middleware(MetricsMiddleware)
 
     application.include_router(ops_router)
     application.include_router(admin_router)

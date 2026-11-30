@@ -21,6 +21,7 @@ from redis.exceptions import RedisError
 from fluxgate.config import Settings, get_settings
 from fluxgate.core.auth.key_authenticator import AuthContext
 from fluxgate.core.billing.tokenizer import estimate_text_tokens
+from fluxgate.core.observability.metrics import record_ratelimit_rejected
 from fluxgate.errors import RateLimitExceededError as BaseRateLimitExceededError
 from fluxgate.errors import ServiceUnavailableError
 from fluxgate.storage.redis.lua_registry import (
@@ -443,6 +444,13 @@ class Limiter:
             self._mark_degraded(bad_code_exc)
             return self._on_backend_failure(bad_code_exc, est)
         self._mark_healthy()
+        dimension = {
+            CODE_RPM: "requests",
+            CODE_TPM: "tokens",
+            CODE_CONCURRENCY: "concurrency",
+            CODE_TOO_LARGE: "request_too_large",
+        }[code]
+        record_ratelimit_rejected(dimension)
         limit = {
             CODE_RPM: ctx.rpm_limit,
             CODE_TPM: ctx.tpm_limit,

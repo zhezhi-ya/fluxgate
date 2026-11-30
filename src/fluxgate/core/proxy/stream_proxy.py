@@ -1,34 +1,21 @@
-"""SSE 流式反向代理核心（DEV_SPEC 6.3、6.4、6.8；M2 范围：不含限流/计费/缓存/熔断/重试）。
+"""SSE 流式反向代理核心与首包前故障转移集成（DEV_SPEC 6.3、6.4、6.8、6.11.1）。
 
 设计要点（对应契约条目）：
 
-* **首包前不回头**：流式时先与上游建立连接并读到**第一个完整的 SSE 数据事件**，之后才向客户端发
-  ``200`` 与响应头。首包前的任何失败都映射为 HTTP 错误响应
-  （429/4xx/502/503/504），**绝不会是 200**。
-  错误体永远使用固定文案，不含上游原文、密钥或内部地址。
+* **首包前不回头与跨渠道容错**：流式时先与上游建立连接并读到**第一个完整的 SSE 数据事件**
+  （非流式读完合法 JSON 字典），之后才向客户端发 ``200`` 与响应头。首包前的可重试故障可在候选渠道间
+  无感切换（受 ``router_max_retries`` 与 ``router_failover_timeout_seconds`` 约束）；全部候选均被
+  熔断器拦截时返回 ``503 upstream_circuit_open`` 并带 ``Retry-After``。错误体永远使用固定脱敏文案，
+  不含上游原文、密钥或内部地址。
 * **透传保真**：逐 chunk 按上游字节原样转发（不重新序列化 JSON）；
-  ``SSEParser``/``StreamMeter`` 只处理
-  副本以抽取 ``usage`` 与累计输出文本。非流式直接返回上游 JSON 字节，不改写 ``model``。
-  ``[DONE]`` 事件（含结尾空行）之后的字节**一律不转发并丢弃**、也不参与计量（``sse.scan_chunk``），
-  因此无论上游字节如何被 TCP 切分，转发内容与计量结果都相同。
-* **首包后断流**：上游中途断开/停滞/协议错误时安全结束客户端流（不挂起、不重试），
-  ``outcome=upstream_aborted``（协议错误为 ``upstream_error``）。**SDK 可见的截断**：HTTP 200 与
-  已发出的数据无法撤回，而官方 SDK 对“缺少 ``[DONE]`` 的正常 EOF”不报错，
-  会把被截断的回复当成完整回复。因此结束客户端流之前，先发一个**脱敏**的 SSE 错误事件
-  ``data: {"error":{"message":"The upstream stream was interrupted.","type":"upstream_error",
-  "code":"upstream_aborted"}}\\n\\n``（固定文案，不含上游原文/地址/密钥），
-  **不发 ``[DONE]``**，再正常结束响应；官方 SDK 的流迭代会因此抛出 ``APIError``。
-  已发出的字节若停在事件中间，先补 ``\\n\\n`` 使错误事件独立成帧。
-  客户端已断开时不再尝试写错误事件；写错误事件失败不影响收尾
-  （日志、连接回收、``StreamResult`` 与不发错误事件时完全一致）。
-* **断连语义**：``ProxyResponse`` 自己实现 ASGI ``__call__``，并发监听
-  ``http.disconnect``；断开即取消
-  代理任务，其 ``finally`` 同步关闭上游连接（不依赖异步生成器的 GC/finalizer，因此关闭是确定性的）。
-  收尾（关闭上游 + 记录 ``StreamResult`` + 结构化日志）放进独立 Task 并用 ``asyncio.shield`` 保护，
-  不会被二次取消打断。
-* ``StreamResult`` 为 M4 预留（outcome 四态、usage、usage_source、output_text_len、
-  ttft_ms、latency_ms）；
-  M2 仅输出 ``event=proxy_result`` 日志，M4 可通过 ``on_result`` 回调接入结算。
+  ``SSEParser``/``StreamMeter`` 只处理副本以抽取 ``usage`` 与累计输出文本。
+  非流式直接返回上游 JSON 字节，不改写 ``model``。
+  ``[DONE]`` 事件（含结尾空行）之后的字节**一律不转发并丢弃**、也不参与计量（``sse.scan_chunk``）。
+* **首包后断流**：上游中途断开/停滞/协议错误时安全结束客户端流（**绝不再重试**），
+  ``outcome=upstream_aborted``（协议错误为 ``upstream_error``），先发脱敏 SSE 错误事件再关闭流。
+* **断连语义**：``ProxyResponse`` 在 ASGI ``__call__`` 内并发监听 ``http.disconnect``；断开即取消
+  代理任务，关闭在途上游连接，若占用了 ``HALF_OPEN`` 探测槽则在 ``asyncio.shield`` 保护下调用
+  ``abort_probe``（不计上游失败），并完成 ``StreamResult`` 日志、指标与计费结算收尾。
 """
 
 import asyncio
@@ -47,6 +34,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.types import Receive, Scope, Send
 
 from fluxgate.config import Settings
+from fluxgate.core.observability.metrics import observe_proxy_ttft, record_proxy_request
 from fluxgate.core.proxy.adapters.base import UpstreamRequest
 from fluxgate.core.proxy.safe_network import UpstreamAddressBlockedError
 from fluxgate.core.proxy.sse import (
@@ -58,6 +46,8 @@ from fluxgate.core.proxy.sse import (
     extract_usage,
     scan_chunk,
 )
+from fluxgate.core.router.circuit_breaker import AcquireTicket, CircuitBreaker
+from fluxgate.core.router.failover_executor import FailoverPlan, FailoverSession
 from fluxgate.errors import build_error_payload
 
 logger = logging.getLogger(__name__)
@@ -130,7 +120,7 @@ class ResultUsageSource(StrEnum):
 
 @dataclass(slots=True, frozen=True)
 class StreamResult:
-    """代理结果（为 M4 结算预留；M2 仅日志输出）。``output_text`` 不进日志。"""
+    """代理结果（供日志、指标与 M4/M5 结算使用）。``output_text`` 不进日志。"""
 
     outcome: Outcome
     status: int
@@ -140,11 +130,13 @@ class StreamResult:
     ttft_ms: int | None
     latency_ms: int
     output_text: str = field(default="", repr=False)
+    channel_id: int | None = None
+    fallback_count: int = 0
 
 
 @dataclass(slots=True, frozen=True)
 class ProxyContext:
-    """一次代理请求的标识信息（日志与 M4 结算使用；不含密钥与消息内容）。
+    """一次代理请求的标识信息（日志与结算使用；不含密钥与消息内容）。
 
     ``internal_request_id`` 由服务端 ``uuid4`` 生成；账务 ``request_id`` 只能由它派生
     （DEV_SPEC 9 章强约束 1），``request_id`` 仅用于链路追踪。
@@ -154,7 +146,7 @@ class ProxyContext:
     internal_request_id: str
     tenant_id: int
     api_key_id: int
-    channel_id: int
+    channel_id: int | None
     model: str
     stream: bool
 
@@ -173,10 +165,7 @@ class ProxyLimits:
 
     @property
     def first_event_buffer_limit(self) -> int:
-        """首个数据事件之前允许缓冲的上游字节上限（防止只发注释/心跳行的上游撑爆内存）。
-
-        合法的首个事件至多 ``max_sse_line_bytes``，再留一倍余量给前置注释/心跳行。
-        """
+        """首个数据事件之前允许缓冲的上游字节上限（防止只发注释/心跳行的上游撑爆内存）。"""
         return min(self.max_response_bytes, 2 * self.max_sse_line_bytes)
 
     @classmethod
@@ -252,6 +241,17 @@ def upstream_pool_exhausted() -> ProxyFailure:
     )
 
 
+def upstream_circuit_open(retry_after_seconds: int) -> ProxyFailure:
+    return ProxyFailure(
+        status=503,
+        error_type="service_unavailable",
+        code="upstream_circuit_open",
+        message="All upstream channels are temporarily unavailable; please retry later",
+        reason="upstream_circuit_open",
+        headers={"Retry-After": str(max(1, int(retry_after_seconds)))},
+    )
+
+
 def upstream_rate_limited(retry_after: str | None) -> ProxyFailure:
     headers = {"Retry-After": retry_after} if retry_after is not None else None
     return ProxyFailure(
@@ -318,6 +318,9 @@ class _ReleasingBody(httpx.AsyncByteStream):
 @dataclass(slots=True)
 class _RunState:
     t0: float
+    channel_id: int | None = None
+    fallback_count: int = 0
+    active_ticket: AcquireTicket | None = None
     meter: StreamMeter = field(default_factory=StreamMeter)
     resp: httpx.Response | None = None
     iterator: AsyncIterator[bytes] | None = None
@@ -360,18 +363,21 @@ class _RunState:
             ttft_ms=self.ttft_ms,
             latency_ms=latency,
             output_text=self.meter.output_text,
+            channel_id=self.channel_id,
+            fallback_count=self.fallback_count,
         )
 
 
 def log_proxy_result(ctx: ProxyContext, result: StreamResult, reason: str | None = None) -> None:
     """输出结构化 ``event=proxy_result`` 日志（字段见 DEV_SPEC 6.8；不含密钥与消息内容）。"""
     usage = result.usage
+    resolved_channel_id = result.channel_id if result.channel_id is not None else ctx.channel_id
     extra: dict[str, Any] = {
         "event": "proxy_result",
         "request_id": ctx.request_id,
         "internal_request_id": ctx.internal_request_id,
         "model": ctx.model,
-        "channel_id": ctx.channel_id,
+        "channel_id": resolved_channel_id,
         "tenant_id": ctx.tenant_id,
         "api_key_id": ctx.api_key_id,
         "stream": ctx.stream,
@@ -383,6 +389,7 @@ def log_proxy_result(ctx: ProxyContext, result: StreamResult, reason: str | None
         "prompt_tokens": usage.prompt_tokens if usage else None,
         "completion_tokens": usage.completion_tokens if usage else None,
         "output_text_len": result.output_text_len,
+        "fallback_count": result.fallback_count,
         "failure_reason": reason,
     }
     level = logging.INFO if result.outcome is Outcome.COMPLETED else logging.WARNING
@@ -390,11 +397,11 @@ def log_proxy_result(ctx: ProxyContext, result: StreamResult, reason: str | None
         level,
         "event=proxy_result request_id=%s internal_request_id=%s model=%s channel_id=%s "
         "tenant_id=%s api_key_id=%s stream=%s status=%s outcome=%s ttft_ms=%s latency_ms=%s "
-        "failure_reason=%s",
+        "fallback_count=%s failure_reason=%s",
         ctx.request_id,
         ctx.internal_request_id,
         ctx.model,
-        ctx.channel_id,
+        resolved_channel_id,
         ctx.tenant_id,
         ctx.api_key_id,
         ctx.stream,
@@ -402,6 +409,7 @@ def log_proxy_result(ctx: ProxyContext, result: StreamResult, reason: str | None
         result.outcome.value,
         result.ttft_ms,
         result.latency_ms,
+        result.fallback_count,
         reason,
         extra=extra,
     )
@@ -434,34 +442,45 @@ def record_non_stream_output(meter: StreamMeter, obj: object) -> None:
 
 
 class ProxyResponse(Response):
-    """代理响应：在 ASGI ``__call__`` 内完成上游请求、首包前判定、透传与收尾。"""
+    """代理响应：在 ASGI ``__call__`` 内完成上游请求（含首包前故障转移）、透传与收尾。"""
 
     def __init__(
         self,
         *,
         client: httpx.AsyncClient,
-        upstream: UpstreamRequest,
+        upstream: UpstreamRequest | None = None,
         ctx: ProxyContext,
         limits: ProxyLimits,
         on_result: Callable[[StreamResult], Awaitable[None]] | None = None,
         companion: Callable[[], Awaitable[None]] | None = None,
+        failover_plan: FailoverPlan | None = None,
+        circuit_breaker: CircuitBreaker | None = None,
     ) -> None:
+        if (upstream is None) == (failover_plan is None):
+            raise ValueError("Exactly one of 'upstream' or 'failover_plan' must be provided")
         super().__init__(status_code=200)
         self._client = client
-        # 不保留 UpstreamRequest 本身：请求体（最高 8 MiB）在 _send_upstream 发送完成后即释放，
-        # 避免长上下文流式请求在整个 SSE 期间驻留一份已无用的请求体副本
-        self._upstream_url = upstream.url
-        self._upstream_headers = dict(upstream.headers)
-        self._upstream_body: bytes | None = upstream.body
+        if upstream is not None:
+            # 不保留 UpstreamRequest 本身：请求体（最高 8 MiB）在 _send_upstream 发送完成后即释放，
+            # 避免长上下文流式请求在整个 SSE 期间驻留一份已无用的请求体副本
+            self._upstream_url = upstream.url
+            self._upstream_headers = dict(upstream.headers)
+            self._upstream_body: bytes | None = upstream.body
+        else:
+            self._upstream_url = ""
+            self._upstream_headers = {}
+            self._upstream_body = None
+        self._failover_plan = failover_plan
+        self._circuit_breaker = circuit_breaker
         self._ctx = ctx
         self._limits = limits
         self._on_result = on_result
-        # 伴随任务工厂（M3 并发租约续租循环）：与代理响应同生命周期，在所有结束路径上取消
+        # 伴随任务工厂（M3/M4 并发租约与预冻结凭证续租循环）：与代理响应同生命周期，结束时取消
         self._companion = companion
 
     # ------------------------------------------------------------------ ASGI 入口
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        state = _RunState(t0=time.monotonic())
+        state = _RunState(t0=time.monotonic(), channel_id=self._ctx.channel_id)
         companion = self._start_companion()
         try:
             await self._serve(scope, receive, send, state)
@@ -519,7 +538,12 @@ class ProxyResponse(Response):
         # 所有向客户端的写（起始/数据/结束/错误响应）都带写超时：慢读/半开死连接不会长期占用上游连接
         send = _guard_send(send, self._limits.client_write_timeout_s)
         try:
-            if self._ctx.stream:
+            if self._failover_plan is not None:
+                if self._ctx.stream:
+                    await self._run_failover_stream(scope, receive, send, state)
+                else:
+                    await self._run_failover_json(scope, receive, send, state)
+            elif self._ctx.stream:
                 await self._run_stream(scope, receive, send, state)
             else:
                 await self._run_json(scope, receive, send, state)
@@ -554,10 +578,32 @@ class ProxyResponse(Response):
         if state.finalized:
             return
         state.finalized = True
+        if self._failover_plan is not None:
+            self._failover_plan.release_resources()
         if state.drain_on_finalize and state.iterator is not None:
             await self._drain(state.iterator)
         await self._close_upstream(state)
+        if state.active_ticket is not None:
+            ticket, state.active_ticket = state.active_ticket, None
+            if ticket.mode == "half_open" and self._circuit_breaker is not None:
+                with contextlib.suppress(Exception):
+                    await self._circuit_breaker.abort_probe(ticket)
         result = state.build_result()
+        try:
+            record_proxy_request(
+                model=self._ctx.model,
+                channel_id=result.channel_id,
+                outcome=result.outcome.value,
+                status=result.status,
+            )
+            if result.ttft_ms is not None and result.channel_id is not None:
+                observe_proxy_ttft(
+                    model=self._ctx.model,
+                    channel_id=result.channel_id,
+                    ttft_seconds=result.ttft_ms / 1000.0,
+                )
+        except Exception:
+            logger.exception("Failed to record proxy prometheus metrics")
         try:
             log_proxy_result(self._ctx, result, state.reason)
         except Exception:  # 日志失败不得影响收尾
@@ -608,6 +654,34 @@ class ProxyResponse(Response):
         state.resp = resp
         return resp
 
+    async def _send_attempt_upstream(
+        self,
+        state: _RunState,
+        upstream: UpstreamRequest,
+        *,
+        first_byte_timeout_s: float,
+    ) -> httpx.Response:
+        timeout = httpx.Timeout(
+            connect=first_byte_timeout_s,
+            read=None,
+            write=first_byte_timeout_s,
+            pool=self._limits.pool_timeout_s,
+        )
+        body = upstream.body
+        headers = {**upstream.headers, "Content-Length": str(len(body))}
+        request = self._client.build_request(
+            "POST",
+            upstream.url,
+            headers=headers,
+            content=_ReleasingBody(body),
+            timeout=timeout,
+        )
+        del body
+        resp = await self._client.send(request, stream=True)
+        resp.request = httpx.Request("POST", upstream.url)
+        state.resp = resp
+        return resp
+
     def _check_status(self, resp: httpx.Response) -> None:
         code = resp.status_code
         if code == 200:
@@ -634,7 +708,7 @@ class ProxyResponse(Response):
         state.response_started = True
         await failure.to_response()(scope, receive, send)
 
-    # ------------------------------------------------------------------ 流式
+    # ------------------------------------------------------------------ 单上游流式（兼容 M2）
     async def _run_stream(
         self, scope: Scope, receive: Receive, send: Send, state: _RunState
     ) -> None:
@@ -663,10 +737,22 @@ class ProxyResponse(Response):
             await self._send_failure(classify_exception(exc), scope, receive, send, state)
             return
 
+        await self._stream_after_first_event(first, iterator, parser, meter, send, state)
+
+    async def _stream_after_first_event(
+        self,
+        first: bytes,
+        iterator: AsyncIterator[bytes],
+        parser: SSEParser,
+        meter: StreamMeter,
+        send: Send,
+        state: _RunState,
+    ) -> None:
         state.ttft_ms = int((time.monotonic() - state.t0) * 1000)
         try:
             await self._start_stream(send, state)
             await self._write(send, first)
+            del first
             state.at_boundary = parser.at_event_boundary
             outcome, reason = await self._pump(iterator, parser, meter, send, state)
             state.finish(outcome, 200, reason)
@@ -683,11 +769,118 @@ class ProxyResponse(Response):
             state.finish(Outcome.CLIENT_DISCONNECTED, 200)
             return
 
-    async def _send_interrupted_event(self, send: Send, state: _RunState) -> None:
-        """首包后上游异常终止：先发脱敏错误事件（不发 [DONE]），让 SDK 能感知截断。
+    # ------------------------------------------------------------------ 多候选故障转移流式（M5）
+    async def _run_failover_stream(
+        self, scope: Scope, receive: Receive, send: Send, state: _RunState
+    ) -> None:
+        assert self._failover_plan is not None
+        cb = self._circuit_breaker or CircuitBreaker(None)
+        session = FailoverSession(self._failover_plan, model=self._ctx.model)
+        first_bytes: bytes | None = None
+        parser: SSEParser | None = None
+        iterator: AsyncIterator[bytes] | None = None
 
-        尽力而为：客户端已断开则跳过；写入失败只标记 ``client_gone``，不改变已确定的 outcome。
-        """
+        while True:
+            if state.client_gone:
+                raise _ClientGone
+            attempt = await session.next_attempt(cb)
+            if attempt is None:
+                await self._send_terminal_failover_error(session, scope, receive, send, state)
+                return
+
+            state.active_ticket = attempt.ticket
+            state.channel_id = attempt.channel_id
+            state.fallback_count = attempt.fallback_count
+            state.meter = StreamMeter()
+            cur_parser = SSEParser(self._limits.max_sse_line_bytes)
+
+            failure: ProxyFailure | None = None
+            try:
+                async with asyncio.timeout(attempt.first_byte_timeout_s):
+                    resp = await self._send_attempt_upstream(
+                        state,
+                        attempt.upstream,
+                        first_byte_timeout_s=attempt.first_byte_timeout_s,
+                    )
+                    self._check_status(resp)
+                    cur_iter = resp.aiter_bytes()
+                    state.iterator = cur_iter
+                    first_bytes = await self._read_first_event(cur_iter, cur_parser, state.meter)
+                    iterator = cur_iter
+                    parser = cur_parser
+            except ProxyFailure as exc:
+                failure = exc
+            except (SSEProtocolError, UpstreamEventError):
+                failure = bad_gateway("protocol_error")
+            except TimeoutError:
+                failure = upstream_timeout("first_byte_timeout")
+            except httpx.HTTPError as exc:
+                failure = classify_exception(exc)
+
+            if failure is not None:
+                await self._close_upstream(state)
+                ticket = attempt.ticket
+                state.active_ticket = None
+                if state.client_gone:
+                    if ticket.mode == "half_open":
+                        await cb.abort_probe(ticket)
+                    raise _ClientGone
+                should_retry = await session.on_failure(
+                    cb,
+                    ticket,
+                    status=failure.status,
+                    code=failure.code,
+                    reason=failure.reason,
+                    failure_obj=failure,
+                )
+                if not should_retry:
+                    await self._send_failure(failure, scope, receive, send, state)
+                    return
+                continue
+
+            ticket = attempt.ticket
+            state.active_ticket = None
+            await session.on_success(cb, ticket)
+            break
+
+        assert first_bytes is not None and iterator is not None and parser is not None
+        await self._stream_after_first_event(
+            first_bytes, iterator, parser, state.meter, send, state
+        )
+
+    async def _send_terminal_failover_error(
+        self,
+        session: FailoverSession,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+        state: _RunState,
+    ) -> None:
+        session.release()
+        if isinstance(session.last_failure, ProxyFailure):
+            await self._send_failure(session.last_failure, scope, receive, send, state)
+            return
+        if session.all_circuits_open:
+            state.channel_id = None
+            state.fallback_count = 0
+            await self._send_failure(
+                upstream_circuit_open(session.retry_after_seconds()),
+                scope,
+                receive,
+                send,
+                state,
+            )
+            return
+        await self._send_failure(
+            upstream_timeout("failover_budget_exhausted"),
+            scope,
+            receive,
+            send,
+            state,
+        )
+
+    async def _send_interrupted_event(self, send: Send, state: _RunState) -> None:
+        """首包后上游异常终止：先发脱敏错误事件（不发 [DONE]），让 SDK 能感知截断。"""
         if state.client_gone:
             return
         payload = UPSTREAM_INTERRUPTED_EVENT
@@ -778,7 +971,7 @@ class ProxyResponse(Response):
     async def _end_stream(send: Send) -> None:
         await send({"type": "http.response.body", "body": b"", "more_body": False})
 
-    # ------------------------------------------------------------------ 非流式
+    # ------------------------------------------------------------------ 单上游非流式（兼容 M2）
     async def _run_json(self, scope: Scope, receive: Receive, send: Send, state: _RunState) -> None:
         limits = self._limits
         body = bytearray()
@@ -822,14 +1015,99 @@ class ProxyResponse(Response):
         )
         await response(scope, receive, send)
 
+    # ------------------------------------------------------------------ 多候选故障转移非流式（M5）
+    async def _run_failover_json(
+        self, scope: Scope, receive: Receive, send: Send, state: _RunState
+    ) -> None:
+        assert self._failover_plan is not None
+        cb = self._circuit_breaker or CircuitBreaker(None)
+        session = FailoverSession(self._failover_plan, model=self._ctx.model)
+
+        while True:
+            if state.client_gone:
+                raise _ClientGone
+            attempt = await session.next_attempt(cb)
+            if attempt is None:
+                await self._send_terminal_failover_error(session, scope, receive, send, state)
+                return
+
+            state.active_ticket = attempt.ticket
+            state.channel_id = attempt.channel_id
+            state.fallback_count = attempt.fallback_count
+            state.meter = StreamMeter()
+            raw_body = bytearray()
+            parsed: dict[str, Any] | None = None
+            failure: ProxyFailure | None = None
+
+            try:
+                async with asyncio.timeout(attempt.first_byte_timeout_s):
+                    resp = await self._send_attempt_upstream(
+                        state,
+                        attempt.upstream,
+                        first_byte_timeout_s=attempt.first_byte_timeout_s,
+                    )
+                    self._check_status(resp)
+                    async for chunk in resp.aiter_bytes():
+                        raw_body += chunk
+                        if len(raw_body) > self._limits.max_response_bytes:
+                            raise bad_gateway("response_too_large")
+                try:
+                    loaded: Any = json.loads(bytes(raw_body))
+                except ValueError:
+                    loaded = None
+                if not isinstance(loaded, dict):
+                    failure = bad_gateway("invalid_json")
+                else:
+                    parsed = loaded
+            except ProxyFailure as exc:
+                failure = exc
+            except TimeoutError:
+                failure = upstream_timeout("timeout")
+            except httpx.HTTPError as exc:
+                failure = classify_exception(exc)
+
+            await self._close_upstream(state)
+            if failure is not None:
+                ticket = attempt.ticket
+                state.active_ticket = None
+                if state.client_gone:
+                    if ticket.mode == "half_open":
+                        await cb.abort_probe(ticket)
+                    raise _ClientGone
+                should_retry = await session.on_failure(
+                    cb,
+                    ticket,
+                    status=failure.status,
+                    code=failure.code,
+                    reason=failure.reason,
+                    failure_obj=failure,
+                )
+                if not should_retry:
+                    await self._send_failure(failure, scope, receive, send, state)
+                    return
+                continue
+
+            assert parsed is not None
+            ticket = attempt.ticket
+            state.active_ticket = None
+            await session.on_success(cb, ticket)
+            usage = extract_usage(parsed)
+            state.meter.usage = usage
+            record_non_stream_output(state.meter, parsed)
+            state.finish(Outcome.COMPLETED, 200)
+            state.response_started = True
+            response = Response(
+                content=bytes(raw_body),
+                status_code=200,
+                media_type="application/json",
+                headers={"Cache-Control": "no-cache"},
+            )
+            await response(scope, receive, send)
+            return
+
 
 def _guard_send(send: Send, timeout: float) -> Send:
-    """包装 ASGI ``send``：写失败或超过 ``timeout`` 秒都抛 ``_ClientGone``（视作客户端已断开）。
-
-    uvicorn 的 ``send`` 在套接字写缓冲满时会阻塞在 ``drain``：客户端慢读但不断开（或半开死连接）
-    时可能挂起到 OS 的 TCP keepalive 超时（可达数小时），期间一直占着上游连接。这里的超时
-    取消该次写入，调用方据此按 ``client_disconnected`` 收尾并立即释放上游连接。
-    """
+    """包装 ASGI ``send``：写失败或超过 ``timeout`` 秒都抛 ``_ClientGone``（视作客户端已断开）。"""
 
     async def guarded(message: MutableMapping[str, Any]) -> None:
         try:
@@ -857,4 +1135,5 @@ __all__ = [
     "drain_background_tasks",
     "log_proxy_result",
     "record_non_stream_output",
+    "upstream_circuit_open",
 ]
