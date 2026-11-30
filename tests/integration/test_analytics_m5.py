@@ -326,25 +326,37 @@ async def test_mysql_explain_confirms_idx_tenant_created_range_scan(
             t_other = (await TenantRepository(session).create(name="explain-t2")).id
             await session.commit()
 
-        # 灌入多租户数据使优化器稳定评估索引选择性
+        # 灌入多租户与窗口外历史日期样本，使 [2026-11-30, 2026-12-01) 具备显著时间过滤选择性
         base_dt = datetime(2026, 11, 30, 6, 0, 0, tzinfo=UTC)
-        bulk_rows = [
-            _row(
-                request_id=f"exp-t1-{i}",
-                tenant_id=t_target,
-                model="gpt-4o",
-                created_at=base_dt,
-            )
-            for i in range(10)
-        ] + [
-            _row(
-                request_id=f"exp-t2-{i}",
-                tenant_id=t_other,
-                model="gpt-4o",
-                created_at=base_dt,
-            )
-            for i in range(30)
-        ]
+        bulk_rows = (
+            [
+                _row(
+                    request_id=f"exp-t1-hist-{i}",
+                    tenant_id=t_target,
+                    model="gpt-4o",
+                    created_at=datetime(2026, 11, (i % 25) + 1, (i % 24), 0, 0, tzinfo=UTC),
+                )
+                for i in range(200)
+            ]
+            + [
+                _row(
+                    request_id=f"exp-t1-{i}",
+                    tenant_id=t_target,
+                    model="gpt-4o",
+                    created_at=base_dt,
+                )
+                for i in range(10)
+            ]
+            + [
+                _row(
+                    request_id=f"exp-t2-{i}",
+                    tenant_id=t_other,
+                    model="gpt-4o",
+                    created_at=base_dt,
+                )
+                for i in range(30)
+            ]
+        )
         async with session_factory() as session:
             await RequestLogRepository(session).bulk_insert(bulk_rows, commit=True)
 
@@ -370,7 +382,9 @@ async def test_mysql_explain_confirms_idx_tenant_created_range_scan(
 
         possible_keys = str(explain_row.get("possible_keys") or "")
         chosen_key = str(explain_row.get("key") or "")
+        access_type = str(explain_row.get("type") or "")
         assert "idx_tenant_created" in possible_keys
         assert chosen_key == "idx_tenant_created"
+        assert access_type == "range"
     finally:
         await close_mysql(engine)
