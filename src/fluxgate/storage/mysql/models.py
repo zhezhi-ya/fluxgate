@@ -324,6 +324,7 @@ class QuotaLedger(Base):
     __table_args__ = (
         UniqueConstraint("request_id", name="uk_request_id"),
         Index("idx_tenant_id_id", "tenant_id", sa.desc("id")),
+        Index("idx_tenant_type_id", "tenant_id", "change_type", sa.desc("id")),
         _MYSQL_TABLE_KWARGS,
     )
 
@@ -348,6 +349,8 @@ class RequestLog(Base):
     __table_args__ = (
         Index("idx_tenant_created", "tenant_id", sa.desc("created_at")),
         Index("idx_request_id", "request_id"),
+        Index("idx_reqlog_tenant_id_id", "tenant_id", sa.desc("id")),
+        Index("idx_reqlog_created_model", "created_at", "model"),
         _MYSQL_TABLE_KWARGS,
     )
 
