@@ -535,6 +535,39 @@ fluxgate/                              # 工作区根目录 (H:\Project\后端)
   - **任务 A（加权路由 + 分布式三态熔断 + 首包前故障转移 + Prometheus `/metrics`）**：`core/router/{__init__,channel_selector,load_balancer,circuit_breaker,failover_executor}.py`、`storage/redis/lua/{cb_acquire,cb_record}.lua`、`core/observability/{__init__,metrics}.py`、`api/middlewares/{__init__,metrics}.py`、`api/ops.py`、`api/v1/chat.py`、`api/deps.py`、`main.py`、`core/proxy/stream_proxy.py`、`core/ratelimit/limiter.py`、`core/billing/quota_manager.py`（仅必要指标埋点）及对应单元/集成/E2E 测试。
   - **任务 B（请求日志批写 Worker + 日志查询与按天/按模型聚合报表 + Reconciler 指标桥接 + README 完整文档）**：`workers/log_batch_writer.py`、`workers/__init__.py`、`workers/reconciler.py`、`storage/mysql/repositories/request_logs.py`、`api/admin/analytics.py`、`api/admin/schemas/analytics.py`、`README.md` 及对应单元/集成测试。任务 A 与任务 B 文件集合完全不相交（`∅`）。
 
+### 6.12 M6 契约：慢 SQL `EXPLAIN` 索引调优 + Locust 压测体系 + 架构文档与真实实测报告（v1.8 新增，M6 并行开发的唯一依据）
+
+#### 6.12.1 慢 SQL `EXPLAIN` 诊断与 `0003_m6_query_indexes` 复合索引调优
+
+针对 M4/M5 跨模块评审识别的三大大数据量查询退化路径，新增 Alembic 迁移 `migrations/versions/0003_m6_query_indexes.py`（`down_revision = "0002_binary_identifier_collation"`）并同步 `storage/mysql/models.py` ORM 索引元数据（严格支持 `upgrade` / `downgrade` 往返无损）：
+1. **`quota_ledgers.idx_tenant_type_id (tenant_id ASC, change_type ASC, id DESC)`**：
+   - 优化目标：① 冷启动懒加载与对账漂移修复的充值水位点查 `SELECT COALESCE(MAX(id), 0) FROM quota_ledgers WHERE tenant_id = :tid AND change_type = 'RECHARGE'`（海量 `CONSUME` 流水下从扫描全部消费行降为 `O(1)` 覆盖索引单点逆序定位 `Select tables optimized away` / `Using index`）；② 管理端按类型过滤游标分页 `GET /admin/tenants/{tid}/ledgers?change_type=...` 与 `GET /admin/ledgers?tenant_id=...&change_type=...`（零非匹配类型扫描、零 `filesort`）。
+2. **`request_logs.idx_reqlog_tenant_id_id (tenant_id ASC, id DESC)`**：
+   - 优化目标：指定租户请求日志游标分页 `GET /admin/tenants/{tid}/request-logs`（`WHERE tenant_id = :tid AND id < :cursor ORDER BY id DESC LIMIT n`），消除无时间范围条件下对低频租户走 `PRIMARY(id)` 全表逆序过滤或走 `idx_tenant_created` 触发 `Using filesort` 的退化。
+3. **`request_logs.idx_reqlog_created_model (created_at ASC, model ASC)`**：
+   - 优化目标：管理端全局跨租户按天/按模型聚合报表 `GET /admin/analytics/usage?start_date=...&end_date=...`（无 `tenant_id` 前缀时无法命中 `idx_tenant_created`），从全表扫描 `type=ALL` 升级为 `created_at` 半开时间区间 `type=range` 索引范围扫描。
+- **可复现实测审计脚本 `scripts/explain_audit.py`**：支持在真实 MySQL 8.0 中构造多租户 skewed 数据集（≥50,000 行流水与日志），自动对比 `0002` 与 `0003` 下上述三条查询的 `EXPLAIN` 执行计划与 `EXPLAIN ANALYZE` 实际扫描行数/毫秒耗时，输出机器可读结果 `benchmarks/results/explain_audit.json` 并清理测试数据。
+
+#### 6.12.2 Locust 压测套件、初始化造数与一键实测脚本
+
+1. **`scripts/seed_demo.py`**：幂等控制面初始化 CLI，经 `/admin/*` 接口一键创建租户、幂等注资充值、签发 API Key、注册主/备 `mock_upstream` 渠道与逻辑模型映射及模型定价，输出 JSON 凭证清单供压测与联调（含后续 M7）直接消费。
+2. **`benchmarks/locustfile.py`**：基于 `locust.HttpUser` 的多场景真实负载模型（兼容 `--headless` 与 Web UI）：
+   - 混合支持：① SSE 流式对话（逐块解析直至 `[DONE]`，额外上报自定义 `chat_sse_ttft` 首包毫秒指标）；② 非流式 JSON 对话；③ `GET /v1/models` 模型发现。
+   - 支持环境变量切换稳态吞吐模式与限流/防超扣压力模式（`BENCH_ALLOW_429`、`BENCH_ALLOW_402`），精确区分预期业务拦截（429/402）与非预期网关错误（5xx/连接异常）。
+3. **`scripts/run_benchmark.py`**：一键全链路实测编排脚本（拉起真实网关、后台三 Worker、主备 Mock 上游并执行 4 组实测矩阵），产出原始实测数据 `benchmarks/results/latest_benchmark.json`：
+   - **矩阵 1（并发阶梯吞吐与尾延迟）**：Locust 无头压测多并发档位下的 QPS、P50/P95/P99 延迟、SSE TTFT P50/P95/P99 与错误率；
+   - **矩阵 2（多维原子限流准确率）**：突发流量下 RPM / TPM / 并发租约拦截精准度核验；
+   - **矩阵 3（高并发紧预算零超扣与 1.3 不变式证明）**：多租户紧余额高并发流式冲击后，核验全过程 `Redis.balance >= 0`、落库后 `MySQL.balance >= 0`、`MySQL 扣减总额 == Σ(CONSUME 流水) == Σ(request_logs.cost_micros)` 且 `Reconciler` 漂移数为 `0`；
+   - **矩阵 4（上游故障注入无感切换与熔断恢复）**：主渠道注入 500 故障下备用渠道接管成功率、自动熔断 `OPEN` 与冷却后单探测恢复 `CLOSED` 实测。
+
+#### 6.12.3 架构文档、实测压测报告与文件所有权
+
+- **真实性铁律（第 9 章验收标准）**：`docs/BENCHMARK_REPORT.md` 中的每一项 QPS、P50/P95/P99、限流计数、对账结果与 `EXPLAIN ANALYZE` 耗时**必须 100% 源自本机真实运行产出的 `benchmarks/results/*.json`**，如实标注硬件、OS（Windows）、单/多进程配置与 Mock 上游延迟参数，**严禁预设或虚构任何数字**。
+- **M6 文件所有权（零重叠划分）**：
+  - **任务 A（慢 SQL 索引迁移 + `EXPLAIN` 审计脚本 + 架构全景文档）**：`src/fluxgate/storage/mysql/models.py`、`migrations/versions/0003_m6_query_indexes.py`、`scripts/explain_audit.py`、`docs/ARCHITECTURE.md`、`tests/unit/test_m6_indexes_metadata.py`、`tests/integration/test_m6_migrations_and_explain.py`。
+  - **任务 B（Locust 压测套件 + 造数与全链路压测运行器）**：`benchmarks/__init__.py`、`benchmarks/locustfile.py`、`scripts/seed_demo.py`、`scripts/run_benchmark.py`、`tests/unit/test_benchmark_tools_m6.py`、`tests/e2e/test_locust_and_seed_m6.py`。
+  - **合流实测与报告阶段（任务 A/B 合入后在无竞争负载下统一执行）**：运行 `explain_audit.py` 与 `run_benchmark.py` 生成 `benchmarks/results/{explain_audit,latest_benchmark}.json`，据此撰写 `docs/BENCHMARK_REPORT.md` 并完成 `README.md` 最终打磨。
+
 ---
 
 ## 7. 存储层设计
