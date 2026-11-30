@@ -23,6 +23,7 @@ from dataplane_support import (
 )
 from fluxgate.core.auth.key_authenticator import AuthContext
 from fluxgate.core.ratelimit.limiter import Lease, Limiter
+from fluxgate.core.router.circuit_breaker import CircuitBreaker
 
 pytestmark = pytest.mark.integration
 
@@ -242,6 +243,10 @@ async def test_complex_input_rejection_has_no_side_effects(
 
 
 async def test_mixed_termination_releases_every_lease(gateway: Gateway) -> None:
+    gateway.app.state.circuit_breaker = CircuitBreaker(
+        gateway.app.state.redis,
+        gateway.settings.model_copy(update={"cb_failure_threshold": 1000}),
+    )
     tenant = await seed_tenant(gateway.settings, concurrency_limit=1)
     key = await seed_api_key(gateway.settings, tenant, rpm_limit=200)
     for model, cipher in [("valid", None), ("broken", "invalid-cipher")]:

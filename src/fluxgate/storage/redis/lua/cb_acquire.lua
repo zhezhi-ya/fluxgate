@@ -93,7 +93,7 @@ if state == 'open' then
         'probe_expires_at_ms',
         string.format('%.0f', lease_until)
     )
-    local ttl = math.floor(state_ttl_ms)
+    local ttl = math.floor(math.max(state_ttl_ms, probe_lease_ms + 60000))
     if redis.call('PTTL', KEYS[1]) < ttl then
         redis.call('PEXPIRE', KEYS[1], ttl)
     end
@@ -112,7 +112,7 @@ if state == 'half_open' then
             'probe_expires_at_ms',
             string.format('%.0f', lease_until)
         )
-        local ttl = math.floor(state_ttl_ms)
+        local ttl = math.floor(math.max(state_ttl_ms, probe_lease_ms + 60000))
         if redis.call('PTTL', KEYS[1]) < ttl then
             redis.call('PEXPIRE', KEYS[1], ttl)
         end

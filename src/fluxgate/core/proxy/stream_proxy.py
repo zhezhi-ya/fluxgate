@@ -715,6 +715,7 @@ class ProxyResponse(Response):
         limits = self._limits
         parser = SSEParser(limits.max_sse_line_bytes)
         meter = state.meter
+        attempt_t0 = time.monotonic()
         try:
             async with asyncio.timeout(limits.first_byte_timeout_s):
                 resp = await self._send_upstream(state)
@@ -722,6 +723,7 @@ class ProxyResponse(Response):
                 iterator = resp.aiter_bytes()
                 state.iterator = iterator
                 first = await self._read_first_event(iterator, parser, meter)
+                state.ttft_ms = int((time.monotonic() - attempt_t0) * 1000)
         except ProxyFailure as failure:
             await self._send_failure(failure, scope, receive, send, state)
             return
@@ -748,7 +750,8 @@ class ProxyResponse(Response):
         send: Send,
         state: _RunState,
     ) -> None:
-        state.ttft_ms = int((time.monotonic() - state.t0) * 1000)
+        if state.ttft_ms is None:
+            state.ttft_ms = int((time.monotonic() - state.t0) * 1000)
         try:
             await self._start_stream(send, state)
             await self._write(send, first)
@@ -791,9 +794,11 @@ class ProxyResponse(Response):
             state.active_ticket = attempt.ticket
             state.channel_id = attempt.channel_id
             state.fallback_count = attempt.fallback_count
+            state.ttft_ms = None
             state.meter = StreamMeter()
             cur_parser = SSEParser(self._limits.max_sse_line_bytes)
 
+            attempt_t0 = time.monotonic()
             failure: ProxyFailure | None = None
             try:
                 async with asyncio.timeout(attempt.first_byte_timeout_s):
@@ -806,6 +811,7 @@ class ProxyResponse(Response):
                     cur_iter = resp.aiter_bytes()
                     state.iterator = cur_iter
                     first_bytes = await self._read_first_event(cur_iter, cur_parser, state.meter)
+                    state.ttft_ms = int((time.monotonic() - attempt_t0) * 1000)
                     iterator = cur_iter
                     parser = cur_parser
             except ProxyFailure as exc:
@@ -871,6 +877,9 @@ class ProxyResponse(Response):
                 state,
             )
             return
+        if session.attempts_made == 0:
+            state.channel_id = None
+            state.fallback_count = 0
         await self._send_failure(
             upstream_timeout("failover_budget_exhausted"),
             scope,

@@ -22,6 +22,7 @@ from dataplane_support import (
     rec,
     seed_api_key,
     seed_channel,
+    seed_pricing,
     seed_tenant,
     split_every,
     wait_until,
@@ -332,33 +333,42 @@ async def test_undecryptable_channel_secret_is_503_without_leaking(
     gateway: Gateway, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     headers, _, _ = await _setup(gateway, name="ok")
-    # 另起一个用“别的主密钥”加密的渠道，并让它成为最优先渠道
+    broken_model = "broken-secret-model"
+    await seed_pricing(gateway.settings, model_name=broken_model)
+    # 独立逻辑模型下无健康备用渠道：用“别的主密钥”加密的渠道必返 503 且绝不泄露密文或明文
     foreign = Fernet(Fernet.generate_key()).encrypt(CHANNEL_SECRET.encode()).decode()
     await seed_channel(
         gateway.settings,
         base_url=gateway.upstream.base_url,
+        mappings=((broken_model, "mock-gpt-x"),),
         api_key_enc=foreign,
         priority=-1,
         name="foreign",
     )
-    resp = await gateway.client.post("/v1/chat/completions", json=chat_body(), headers=headers)
+    resp = await gateway.client.post(
+        "/v1/chat/completions", json=chat_body(model=broken_model), headers=headers
+    )
     assert resp.status_code == 503
     assert resp.json()["error"]["code"] == "service_unavailable"
     assert CHANNEL_SECRET not in resp.text and foreign not in resp.text
     assert gateway.upstream.requests == []
 
-    # 主密钥缺失同样是 503
+    # 全部候选密文损坏同样是 503 且不回显非法 token
     garbage = await seed_channel(
         gateway.settings,
         base_url=gateway.upstream.base_url,
+        mappings=((broken_model, "mock-gpt-x"),),
         api_key_enc="not-a-fernet-token",
         priority=-2,
         name="garbage",
     )
     assert garbage
-    resp = await gateway.client.post("/v1/chat/completions", json=chat_body(), headers=headers)
+    resp = await gateway.client.post(
+        "/v1/chat/completions", json=chat_body(model=broken_model), headers=headers
+    )
     assert resp.status_code == 503 and "not-a-fernet-token" not in resp.text
 
+    # 主密钥缺失时即使渠道密文合法（ok 渠道），同样 fail-fast 返回 503
     from fluxgate.config import get_settings
 
     monkeypatch.setenv("FERNET_KEY", "")

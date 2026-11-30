@@ -44,6 +44,9 @@ from fluxgate.config import Settings
 from fluxgate.core.crypto import encrypt_secret
 from fluxgate.core.observability.metrics import (
     FLUXGATE_CIRCUIT_BREAKER_REJECTED_TOTAL,
+    FLUXGATE_CIRCUIT_BREAKER_STATE,
+    FLUXGATE_CIRCUIT_BREAKER_TRANSITIONS_TOTAL,
+    FLUXGATE_PROXY_TTFT_SECONDS,
     FLUXGATE_ROUTER_FAILOVER_TOTAL,
 )
 from fluxgate.core.proxy.safe_network import create_upstream_client
@@ -770,3 +773,380 @@ async def test_proxy_response_socket_failover_non_retryable_4xx_all_open_and_bod
         await upstream_client.aclose()
         await primary.stop()
         await backup.stop()
+
+
+# ==================================== 5. M5 跨模块评审收敛补充单测
+
+
+async def test_partial_open_skip_then_budget_exhausted_returns_504_not_503() -> None:
+    """【评审 一般-1】部分候选 OPEN 跳过 + 后续候选触发总预算耗尽时，必返 504 而非 503。"""
+    fernet_key = new_fernet_key()
+    cfg = Settings(
+        _env_file=None,
+        fernet_key=SecretStr(fernet_key),
+        allow_private_upstream_urls=True,
+        router_max_retries=2,
+        router_failover_timeout_seconds=0.06,
+    )
+    enc = encrypt_secret("sk-budget-test-1234", settings=cfg)
+    payload = {"model": "gpt-x", "messages": [{"role": "user", "content": "hi"}], "stream": True}
+
+    # 1) FailoverSession 纯状态机：渠道 1 OPEN 跳过，进入渠道 2 前总预算已耗尽
+    clock = _FakeClock(start=500.0)
+    plan1 = prepare_failover_plan(
+        [
+            _cand(1, priority=0, api_key_enc=enc),
+            _cand(2, priority=1, api_key_enc=enc),
+        ],
+        payload=dict(payload),
+        settings=cfg,
+    )
+
+    class _ClockSkewCB(CircuitBreaker):
+        def __init__(self) -> None:
+            super().__init__(None, cfg)
+            self.aborted: list[int] = []
+
+        async def acquire(
+            self, channel_id: int, *, channel_timeout_ms: int = 5000, attempt_id: str | None = None
+        ) -> AcquireTicket:
+            _ = (channel_timeout_ms, attempt_id)
+            if channel_id == 1:
+                clock.now += 0.08  # 跳过渠道 1 后总预算已超期
+                return AcquireTicket(False, 1, "a1", "open", 1, 3000)
+            return AcquireTicket(True, channel_id, "a2", "closed", 0, 0)
+
+        async def abort_probe(self, ticket: AcquireTicket) -> tuple[Any, bool]:
+            self.aborted.append(ticket.channel_id)
+            return "half_open", False
+
+    session1 = FailoverSession(plan1, model="gpt-x", timer=clock)
+    assert await session1.next_attempt(_ClockSkewCB()) is None
+    assert session1.attempts_made == 0
+    assert session1.budget_exhausted is True
+    assert session1.all_circuits_open is False
+
+    # 2) ProxyResponse 端到端：101 OPEN 跳过，202 acquire 慢返回 half_open 后耗尽预算 -> 504
+    upstream = FakeUpstream()
+    await upstream.start()
+    upstream_client = create_upstream_client(cfg)
+    aborted_ids: list[int] = []
+    results: list[StreamResult] = []
+
+    class _SlowSecondAcquireCB(CircuitBreaker):
+        def __init__(self) -> None:
+            super().__init__(None, cfg)
+
+        async def acquire(
+            self, channel_id: int, *, channel_timeout_ms: int = 5000, attempt_id: str | None = None
+        ) -> AcquireTicket:
+            _ = (channel_timeout_ms, attempt_id)
+            if channel_id == 101:
+                return AcquireTicket(False, 101, "t-101", "open", 1, 4000)
+            await asyncio.sleep(0.09)
+            return AcquireTicket(True, 202, "t-202", "half_open", 2, 0)
+
+        async def abort_probe(self, ticket: AcquireTicket) -> tuple[Any, bool]:
+            aborted_ids.append(ticket.channel_id)
+            return "half_open", False
+
+    from fastapi import FastAPI, Request
+    from starlette.responses import Response
+
+    app = FastAPI()
+    cb = _SlowSecondAcquireCB()
+
+    @app.post("/v1/chat/completions")
+    async def endpoint(request: Request) -> Response:
+        body_dict: dict[str, Any] = await request.json()
+        plan = prepare_failover_plan(
+            [
+                _cand(101, priority=0, base_url=upstream.base_url, api_key_enc=enc),
+                _cand(202, priority=1, base_url=upstream.base_url, api_key_enc=enc),
+            ],
+            payload=body_dict,
+            settings=cfg,
+        )
+
+        async def on_res(res: StreamResult) -> None:
+            results.append(res)
+
+        return ProxyResponse(
+            client=upstream_client,
+            ctx=ProxyContext(
+                request_id="req-budget",
+                internal_request_id=str(uuid.uuid4()),
+                tenant_id=1,
+                api_key_id=1,
+                channel_id=None,
+                model="gpt-x",
+                stream=bool(body_dict.get("stream", False)),
+            ),
+            limits=ProxyLimits.from_settings(cfg, channel_timeout_ms=2000),
+            on_result=on_res,
+            failover_plan=plan,
+            circuit_breaker=cb,
+        )
+
+    try:
+        async with serve_app(app) as url:
+            async with httpx.AsyncClient(base_url=url, timeout=5.0) as client:
+                for stream_flag in (True, False):
+                    resp = await client.post(
+                        "/v1/chat/completions",
+                        json={
+                            "model": "gpt-x",
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "stream": stream_flag,
+                        },
+                    )
+                    assert resp.status_code == 504
+                    assert resp.json()["error"]["code"] == "upstream_timeout"
+                    assert "retry-after" not in resp.headers
+                assert upstream.requests == []
+                assert aborted_ids == [202, 202]
+                assert await wait_until(lambda: len(results) == 2)
+                for res in results:
+                    assert res.status == 504
+                    assert res.channel_id is None
+                    assert res.fallback_count == 0
+    finally:
+        await upstream_client.aclose()
+        await upstream.stop()
+
+
+async def test_circuit_breaker_long_timeout_channel_state_ttl_guard() -> None:
+    """【评审 一般-2】timeout_ms=600_000 时 state_ttl_ms 至少为 probe_lease_ms * 2。"""
+    recorded_args: list[tuple[Any, ...]] = []
+
+    def handler(_sha: str, _numkeys: int, keys_and_args: tuple[Any, ...]) -> Any:
+        recorded_args.append(keys_and_args)
+        return [2, "half_open", 1, 0]
+
+    redis = _ScriptedCBRedis(handler)
+    cfg = Settings(_env_file=None, cb_window_seconds=60, cb_open_cooldown_seconds=30)
+    cb = CircuitBreaker(redis, cfg)
+
+    ticket = await cb.acquire(88, channel_timeout_ms=600_000, attempt_id="long-probe")
+    assert ticket.allowed is True and ticket.mode == "half_open"
+    assert len(recorded_args) == 1
+    # keys_and_args = (k1, k2, attempt_id, open_cooldown_ms, probe_lease_ms, state_ttl_ms)
+    _, _, aid, open_cooldown_ms, probe_lease_ms, state_ttl_ms = recorded_args[0]
+    assert aid == "long-probe"
+    assert open_cooldown_ms == 30_000
+    assert probe_lease_ms == 605_000
+    assert state_ttl_ms == 1_210_000
+    assert state_ttl_ms > probe_lease_ms
+    await cb.aclose()
+
+
+async def test_circuit_breaker_cancelled_record_probe_syncs_backoff_and_healthy_metrics() -> None:
+    """【评审 一般-3】_record 恢复探测协程被取消时：失败刷新退避窗口，成功恢复健康并同步指标。"""
+    clock = _FakeClock(start=1000.0)
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+    mode = {"behavior": "down"}
+
+    async def handler(_sha: str, _numkeys: int, keys_and_args: tuple[Any, ...]) -> Any:
+        _ = keys_and_args
+        if mode["behavior"] == "down":
+            raise RedisError("initial down")
+        if mode["behavior"] == "probe_record_fail":
+            entered.set()
+            await gate.wait()
+            raise TimeoutError("record probe timeout")
+        if mode["behavior"] == "probe_record_open":
+            entered.set()
+            await gate.wait()
+            return ["open", 1]
+        return [1, "closed", 2, 0]
+
+    redis = _ScriptedCBRedis(handler)
+    cfg = Settings(_env_file=None, cb_window_seconds=60, cb_open_cooldown_seconds=30)
+    cb = CircuitBreaker(redis, cfg, timer=clock, redis_retry_backoff_seconds=1.0)
+
+    # 先让熔断器进入降级退避态（_redis_down_until = 1001.0）
+    t_deg = await cb.acquire(303)
+    assert t_deg.degraded_noop is True and cb.is_degraded is True
+    assert len(redis.calls) == 1
+
+    # 1) 退避到期（t=1001.2）：_record 抢到恢复探测门闩后调用方被取消，底层随后超时失败
+    clock.now = 1001.2
+    mode["behavior"] = "probe_record_fail"
+    real_ticket = AcquireTicket(
+        allowed=True,
+        channel_id=303,
+        attempt_id="rec-probe-1",
+        mode="closed",
+        epoch=0,
+        retry_after_ms=0,
+    )
+    rec_task_fail = asyncio.create_task(cb.record_failure(real_ticket))
+    await asyncio.wait_for(entered.wait(), timeout=1.0)
+    assert len(redis.calls) == 2
+
+    clock.now = 1001.5
+    rec_task_fail.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await rec_task_fail
+
+    # 底层尚未结束期间，门闩仍为 True，并发请求不会击穿至 Redis
+    bypass_inflight = await cb.acquire(303)
+    assert bypass_inflight.degraded_noop is True
+    assert len(redis.calls) == 2
+
+    # 放行底层失败：回调必须在 t=1001.5 刷新 _redis_down_until = 1002.5
+    gate.set()
+    await cb.aclose()
+    await asyncio.sleep(0)
+    assert cb.is_degraded is True
+
+    # t=1002.2 仍处于新退避窗口内，绝不击穿访问 Redis！
+    clock.now = 1002.2
+    bypass_after_fail = await cb.acquire(303)
+    assert bypass_after_fail.degraded_noop is True
+    assert len(redis.calls) == 2
+
+    # 2) 新退避到期（t=1002.6）：_record 恢复探测被取消，但底层成功返回 ("open", 1)
+    entered.clear()
+    gate.clear()
+    clock.now = 1002.6
+    mode["behavior"] = "probe_record_open"
+    before_trans = FLUXGATE_CIRCUIT_BREAKER_TRANSITIONS_TOTAL.labels(
+        channel_id="303",
+        to_state="open",
+    )._value.get()
+
+    rec_task_ok = asyncio.create_task(cb.record_failure(real_ticket))
+    await asyncio.wait_for(entered.wait(), timeout=1.0)
+    rec_task_ok.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await rec_task_ok
+
+    gate.set()
+    await cb.aclose()
+    await asyncio.sleep(0)
+
+    assert cb.is_degraded is False
+    assert FLUXGATE_CIRCUIT_BREAKER_STATE.labels(channel_id="303")._value.get() == 2
+    after_trans = FLUXGATE_CIRCUIT_BREAKER_TRANSITIONS_TOTAL.labels(
+        channel_id="303",
+        to_state="open",
+    )._value.get()
+    assert after_trans == before_trans + 1
+
+    # 已恢复健康：后续 acquire 正常走 Redis
+    mode["behavior"] = "healthy"
+    normal = await cb.acquire(303)
+    assert normal.degraded_noop is False and normal.epoch == 2
+    await cb.aclose()
+
+
+async def test_failover_stream_ttft_measures_winning_attempt_not_total_request() -> None:
+    """【评审 建议-1】主渠道慢超时切备用快首包时，ttft_ms 仅计备用耗时，latency_ms 计总耗时。"""
+    slow_primary = FakeUpstream()
+    fast_backup = FakeUpstream()
+    await slow_primary.start()
+    await fast_backup.start()
+
+    fernet_key = new_fernet_key()
+    cfg = Settings(
+        _env_file=None,
+        fernet_key=SecretStr(fernet_key),
+        allow_private_upstream_urls=True,
+        router_max_retries=2,
+        router_failover_timeout_seconds=5.0,
+    )
+    enc = encrypt_secret("sk-ttft-secret-5678", settings=cfg)
+    upstream_client = create_upstream_client(cfg)
+    results: list[StreamResult] = []
+
+    slow_primary.behavior = Behavior(hang_before_headers=True)
+    sse_payload = make_sse_stream(["fast", "-backup"], prompt_tokens=3)
+    fast_backup.behavior = Behavior(pieces=split_every(sse_payload, 32))
+
+    from fastapi import FastAPI, Request
+    from starlette.responses import Response
+
+    app = FastAPI()
+
+    @app.post("/v1/chat/completions")
+    async def endpoint(request: Request) -> Response:
+        body_dict: dict[str, Any] = await request.json()
+        plan = prepare_failover_plan(
+            [
+                _cand(
+                    501,
+                    priority=0,
+                    base_url=slow_primary.base_url,
+                    api_key_enc=enc,
+                    timeout_ms=280,
+                ),
+                _cand(
+                    502,
+                    priority=1,
+                    base_url=fast_backup.base_url,
+                    api_key_enc=enc,
+                    timeout_ms=2000,
+                ),
+            ],
+            payload=body_dict,
+            settings=cfg,
+        )
+
+        async def on_res(res: StreamResult) -> None:
+            results.append(res)
+
+        return ProxyResponse(
+            client=upstream_client,
+            ctx=ProxyContext(
+                request_id="req-ttft",
+                internal_request_id=str(uuid.uuid4()),
+                tenant_id=1,
+                api_key_id=1,
+                channel_id=None,
+                model="gpt-ttft",
+                stream=True,
+            ),
+            limits=ProxyLimits.from_settings(cfg, channel_timeout_ms=2000),
+            on_result=on_res,
+            failover_plan=plan,
+            circuit_breaker=CircuitBreaker(None, cfg),
+        )
+
+    try:
+        before_sum = FLUXGATE_PROXY_TTFT_SECONDS.labels(
+            model="gpt-ttft",
+            channel_id="502",
+        )._sum.get()
+        async with serve_app(app) as url:
+            async with httpx.AsyncClient(base_url=url, timeout=5.0) as client:
+                resp = await client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": "gpt-ttft",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "stream": True,
+                    },
+                )
+                assert resp.status_code == 200
+                assert parse_sse_data(resp.content)[-1] == "[DONE]"
+
+        assert await wait_until(lambda: len(results) == 1)
+        res = results[0]
+        assert res.channel_id == 502 and res.fallback_count == 1
+        assert res.ttft_ms is not None
+        # 主渠道超时约 280ms；备用渠道本地首包应在数毫秒至几十毫秒内完成，绝不叠加主渠道的 280ms
+        assert res.ttft_ms < 180
+        assert res.latency_ms >= 260
+        assert res.latency_ms >= res.ttft_ms
+
+        after_sum = FLUXGATE_PROXY_TTFT_SECONDS.labels(
+            model="gpt-ttft",
+            channel_id="502",
+        )._sum.get()
+        assert after_sum - before_sum == pytest.approx(res.ttft_ms / 1000.0, abs=1e-6)
+    finally:
+        await upstream_client.aclose()
+        await slow_primary.stop()
+        await fast_backup.stop()

@@ -24,7 +24,13 @@ import pytest
 from redis.asyncio import Redis
 from redis.exceptions import ResponseError
 
-from fluxgate.core.router.circuit_breaker import cb_channel_key, cb_failures_key
+from fluxgate.config import Settings
+from fluxgate.core.router.circuit_breaker import (
+    CircuitBreaker,
+    cb_channel_key,
+    cb_failures_key,
+    compute_probe_lease_ms,
+)
 from fluxgate.storage.redis import close_redis, create_redis_client, get_lua_registry
 
 pytestmark = pytest.mark.integration
@@ -350,3 +356,83 @@ async def test_cb_lua_rejects_invalid_keys_and_argv(redis_client: Redis) -> None
             await reg.run("cb_record.lua", keys=keys, args=bad_rec)
 
     assert await redis_client.exists(*keys) == 0
+
+
+async def test_long_timeout_channel_half_open_state_ttl_exceeds_probe_lease(
+    redis_client: Redis,
+) -> None:
+    # 1. 直接验证 cb_acquire.lua 双重兜底：即使调用方传默认 state_ttl_ms=300_000，
+    #    当 timeout_ms=600_000（probe_lease_ms=605_000）时 PTTL 仍严格大于 probe_lease_ms
+    cid_lua = 140
+    probe_lease_ms = compute_probe_lease_ms(600_000, 30_000)
+    assert probe_lease_ms == 605_000
+
+    st, tr = await cb_record(
+        redis_client,
+        cid=cid_lua,
+        attempt_id="trip-long",
+        mode="closed",
+        acquire_epoch=0,
+        event="failure",
+        failure_threshold=1,
+        open_cooldown_ms=120,
+        state_ttl_ms=300_000,
+    )
+    assert (st, tr) == ("open", 1)
+    await asyncio.sleep(0.16)
+
+    code, mode, ep, _ = await cb_acquire(
+        redis_client,
+        cid=cid_lua,
+        attempt_id="slow-probe-1",
+        open_cooldown_ms=120,
+        probe_lease_ms=probe_lease_ms,
+        state_ttl_ms=300_000,
+    )
+    assert (code, mode, ep) == (2, "half_open", 1)
+    pttl_open_to_half = await redis_client.pttl(cb_channel_key(cid_lua))
+    assert pttl_open_to_half > probe_lease_ms
+
+    # 验证 half_open 分支重获探测槽时同样将过短的 PTTL 抬升至 > probe_lease_ms
+    await cb_record(
+        redis_client,
+        cid=cid_lua,
+        attempt_id="slow-probe-1",
+        mode="half_open",
+        acquire_epoch=1,
+        event="abort_probe",
+        state_ttl_ms=300_000,
+    )
+    await redis_client.pexpire(cb_channel_key(cid_lua), 50_000)
+    code2, mode2, ep2, _ = await cb_acquire(
+        redis_client,
+        cid=cid_lua,
+        attempt_id="slow-probe-2",
+        open_cooldown_ms=120,
+        probe_lease_ms=probe_lease_ms,
+        state_ttl_ms=300_000,
+    )
+    assert (code2, mode2, ep2) == (2, "half_open", 1)
+    pttl_half_reacquire = await redis_client.pttl(cb_channel_key(cid_lua))
+    assert pttl_half_reacquire > probe_lease_ms
+
+    # 2. 验证 Python CircuitBreaker.acquire(channel_timeout_ms=600_000) 传入 probe_lease_ms * 2
+    cid_py = 141
+    cfg = Settings(
+        _env_file=None,
+        cb_failure_threshold=1,
+        cb_open_cooldown_seconds=1,
+        cb_window_seconds=60,
+    )
+    cb = CircuitBreaker(redis_client, cfg)
+    t_init = await cb.acquire(cid_py, channel_timeout_ms=600_000)
+    assert t_init.allowed is True and t_init.mode == "closed"
+    assert await cb.record_failure(t_init) == ("open", True)
+    await asyncio.sleep(1.08)
+
+    t_probe = await cb.acquire(cid_py, channel_timeout_ms=600_000)
+    assert t_probe.allowed is True and t_probe.mode == "half_open"
+    pttl_py = await redis_client.pttl(cb_channel_key(cid_py))
+    assert pttl_py > probe_lease_ms * 2 - 5_000
+    assert pttl_py > probe_lease_ms
+    await cb.aclose()

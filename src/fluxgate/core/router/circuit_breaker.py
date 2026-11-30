@@ -201,7 +201,10 @@ class CircuitBreaker:
         window_ms = self._settings.cb_window_seconds * 1000
         open_cooldown_ms = self._settings.cb_open_cooldown_seconds * 1000
         probe_lease_ms = compute_probe_lease_ms(channel_timeout_ms, open_cooldown_ms)
-        state_ttl_ms = compute_state_ttl_ms(window_ms, open_cooldown_ms)
+        state_ttl_ms = max(
+            compute_state_ttl_ms(window_ms, open_cooldown_ms),
+            probe_lease_ms * 2,
+        )
         return window_ms, open_cooldown_ms, probe_lease_ms, state_ttl_ms
 
     async def _call_acquire(
@@ -390,6 +393,49 @@ class CircuitBreaker:
         )
         return new_state, int(raw_transitioned) == 1
 
+    def _apply_record_outcome(
+        self,
+        channel_id: int,
+        new_state: str,
+        transitioned: bool,
+    ) -> CircuitState | None:
+        if new_state not in _VALID_STATES:
+            self._mark_degraded(ValueError(f"Unexpected cb_record state: {new_state!r}"))
+            return None
+        self._mark_healthy()
+        typed_state: CircuitState = (
+            "open"
+            if new_state == "open"
+            else ("half_open" if new_state == "half_open" else "closed")
+        )
+        self._known_states[channel_id] = typed_state
+        record_cb_state(channel_id, typed_state)
+        if transitioned:
+            record_cb_transition(channel_id, typed_state)
+        return typed_state
+
+    def _on_cancelled_record_done(
+        self,
+        channel_id: int,
+        is_probe: bool,
+        task: "asyncio.Future[tuple[str, bool]]",
+    ) -> None:
+        """记录协程在途被取消后：同步底层执行结果以刷新降级退避或恢复健康及指标状态。"""
+        if task.cancelled():
+            if is_probe:
+                self._probing = False
+            return
+        exc = task.exception()
+        if exc is not None:
+            if isinstance(exc, (*_REDIS_FAILURES, TypeError, ValueError)):
+                self._mark_degraded(exc)
+            elif is_probe:
+                self._probing = False
+            return
+
+        new_state, transitioned = task.result()
+        self._apply_record_outcome(channel_id, new_state, transitioned)
+
     async def _record(self, ticket: AcquireTicket, event: RecordEvent) -> tuple[CircuitState, bool]:
         if not ticket.allowed or ticket.degraded_noop:
             return "closed", False
@@ -420,8 +466,9 @@ class CircuitBreaker:
         try:
             new_state, transitioned = await asyncio.shield(task)
         except asyncio.CancelledError:
-            if is_probe:
-                task.add_done_callback(lambda _t: setattr(self, "_probing", False))
+            task.add_done_callback(
+                lambda done: self._on_cancelled_record_done(ticket.channel_id, is_probe, done)
+            )
             raise
         except (*_REDIS_FAILURES, TypeError, ValueError) as exc:
             self._mark_degraded(exc)
@@ -439,21 +486,9 @@ class CircuitBreaker:
                 self._probing = False
             raise
 
-        if new_state not in _VALID_STATES:
-            bad_exc = ValueError(f"Unexpected cb_record state: {new_state!r}")
-            self._mark_degraded(bad_exc)
+        typed_state = self._apply_record_outcome(ticket.channel_id, new_state, transitioned)
+        if typed_state is None:
             return "closed", False
-
-        self._mark_healthy()
-        typed_state: CircuitState = (
-            "open"
-            if new_state == "open"
-            else ("half_open" if new_state == "half_open" else "closed")
-        )
-        self._known_states[ticket.channel_id] = typed_state
-        record_cb_state(ticket.channel_id, typed_state)
-        if transitioned:
-            record_cb_transition(ticket.channel_id, typed_state)
         return typed_state, transitioned
 
     async def record_success(self, ticket: AcquireTicket) -> tuple[CircuitState, bool]:

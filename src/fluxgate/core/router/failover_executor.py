@@ -282,7 +282,11 @@ class FailoverSession:
 
     @property
     def all_circuits_open(self) -> bool:
-        return self.attempts_made == 0 and self._min_retry_after_ms is not None
+        return (
+            self.attempts_made == 0
+            and not self.budget_exhausted
+            and self._min_retry_after_ms is not None
+        )
 
     def retry_after_seconds(self) -> int:
         if self._min_retry_after_ms is None:
