@@ -21,7 +21,7 @@
 
 ## 环境要求
 
-- **Python**：3.12（推荐使用 Anaconda 环境 `fluxgate`，路径 `H:\Anaconda\envs\fluxgate`，固定 `>=3.12,<3.13`）
+- **Python**：3.12（推荐使用 Conda 环境 `fluxgate`，固定 `>=3.12,<3.13`）
 - **Docker & Docker Compose**：用于本地运行 MySQL 8.0（宿主机默认 `23306`）与 Redis 7（宿主机默认 `26379`）
 
 ---
@@ -229,7 +229,7 @@ curl -X POST http://127.0.0.1:8001/mock/reset
   - **三重幂等多退少补结算**：预冻结成功后同步执行 `lease.handoff_to_settlement()` 将并发槽释放与 TPM 回补所有权移交结算脚本（含 `EVALSHA` 在途取消防孤儿补偿）。流结束/异常/断连在 `asyncio.shield` 保护下执行 `quota_settle.lua`（以 `DEL quota:reservation:{req_id} == 1` 为全部副作用唯一门控，与 `quota_reclaim.lua` 严格互斥）：① 首包前失败 `actual_cost=0`（`usage_source="none"`）全额退款且不写账务流；② 上游返回官方 `usage` 按 `upstream` 计费；③ 首包后断连/断流/缺省 `usage` 按已输出文本 `estimated` 估算计费（超过保留上限的截断部分补计 `ceil(extra / 3)`），所有实际扣费均受 `max_freeze` 二次封顶，原子退回 `max_freeze - actual_cost`、释放并发槽、回补多余预估 TPM，并向 `stream:billing_ledger`（`actual_cost > 0`）与 `stream:request_logs` 追加事件。
 - **充值水位防双倍加款与乱序去重**（`storage/redis/balance_sync.py` + `incrby_if_exists.lua`）：管理端 `POST /admin/tenants/{id}/recharges` 提交 MySQL 后调用 `incrby_if_exists.lua` 同步热余额：当 `ledger_id <= quota:recharge_watermark:{tid}` 时直接跳过（该笔充值已包含在懒加载或对账快照中，彻底杜绝双倍加款）；同时以 `quota:recharge_applied:{ledger_id}`（`EX 600`）做单笔幂等去重而不盲目抬高水位，允许并发新充值乱序到达 Redis 时全部准确入账。
 - **管理端资金流水游标分页查询**（`api/admin/analytics.py`）：
-  - `GET /admin/tenants/{tenant_id}/ledgers`：查询指定租户的资金变动流水（租户不存在返回 `404`），支持可选 `change_type`（`RECHARGE` / `CONSUME` / `ADJUST`）、`cursor`（上一页 `next_cursor`，走 `WHERE id < cursor ORDER BY id DESC` 精准命中 `idx_tenant_id_id`）与 `limit`（默认 `20`，范围 `1..100`），返回 `{items, next_cursor, has_more}`。
+  - `GET /admin/tenants/{tenant_id}/ledgers`：查询指定租户的资金变动流水（租户不存在返回 `404`），支持可选 `change_type`（`RECHARGE` / `CONSUME` / `ADJUST`）、`cursor`（上一页 `next_cursor`，走 `WHERE id < cursor ORDER BY id DESC`；带 `change_type` 命中 `idx_tenant_type_id`，无 `change_type` 命中 `idx_tenant_id_id`）与 `limit`（默认 `20`，范围 `1..100`），返回 `{items, next_cursor, has_more}`。
   - `GET /admin/ledgers`：全局资金流水游标分页查询，支持可选 `tenant_id`、`change_type`、`cursor`、`limit` 过滤。
 
 #### 加权优先级路由、分布式三态熔断与首包前故障转移（M5，`DEV_SPEC.md` 6.11.1 ~ 6.11.2）
@@ -393,9 +393,9 @@ docker compose --profile app up -d --wait workers
 
 | 接口 | 说明 |
 | :--- | :--- |
-| `GET /admin/tenants/{tenant_id}/ledgers` · `GET /admin/ledgers` | 指定租户（不存在返 `404`）或全局资金变动流水游标分页查询（`WHERE id < cursor ORDER BY id DESC` 命中 `idx_tenant_id_id`） |
-| `GET /admin/tenants/{tenant_id}/request-logs` · `GET /admin/request-logs` | 指定租户（不存在返 `404`）或全局请求调用审计日志游标分页查询，支持 `tenant_id`、`model`（二进制大小写敏感）、`status_code`（`100..599`）、`start_time` / `end_time`（UTC ISO8601，起止倒置返 `422`）、`cursor` 与 `limit`（`1..100`） |
-| `GET /admin/tenants/{tenant_id}/analytics/usage` · `GET /admin/analytics/usage` | 按 `(UTC 自然日, model)` 聚合统计报表，支持 `tenant_id`、`model`、`start_date` / `end_date`（`YYYY-MM-DD` UTC，含；倒置返 `422`）。内部将日期区间转写为半开区间 `[start_dt, end_next_day_dt)` 精准命中 `idx_tenant_created` 范围扫描（不在 `WHERE` 对列套 `DATE()`），返回分桶 `items`（总请求、成功/错误/故障转移请求数、输入/输出 Token、总消费微元、平均延迟、可空平均 TTFT）与全局汇总 `summary` |
+| `GET /admin/tenants/{tenant_id}/ledgers` · `GET /admin/ledgers` | 指定租户（不存在返 `404`）或全局资金变动流水游标分页查询（`WHERE id < cursor ORDER BY id DESC`；租户账单分页带 `change_type` 命中 `idx_tenant_type_id`，无 `change_type` 命中 `idx_tenant_id_id`） |
+| `GET /admin/tenants/{tenant_id}/request-logs` · `GET /admin/request-logs` | 指定租户（不存在返 `404`）或全局请求调用审计日志游标分页查询，支持 `tenant_id`、`model`（二进制大小写敏感）、`status_code`（`100..599`）、`start_time` / `end_time`（UTC ISO8601，起止倒置返 `422`）、`cursor` 与 `limit`（`1..100`）；租户请求日志游标分页无时间条件命中 `idx_reqlog_tenant_id_id` |
+| `GET /admin/tenants/{tenant_id}/analytics/usage` · `GET /admin/analytics/usage` | 按 `(UTC 自然日, model)` 聚合统计报表，支持 `tenant_id`、`model`、`start_date` / `end_date`（`YYYY-MM-DD` UTC，含；倒置返 `422`）。内部将日期区间转写为半开区间 `[start_dt, end_next_day_dt)`（不在 `WHERE` 对列套 `DATE()`），指定 `tenant_id` 命中 `idx_tenant_created` 范围扫描、全局跨租户命中 `idx_reqlog_created_model` 范围扫描，返回分桶 `items`（总请求、成功/错误/故障转移请求数、输入/输出 Token、总消费微元、平均延迟、可空平均 TTFT）与全局汇总 `summary` |
 
 #### 运维探针与 Prometheus `/metrics` 指标（`api/ops.py`，`DEV_SPEC.md` 6.11.4）
 
@@ -433,15 +433,18 @@ python -m locust -f benchmarks/locustfile.py --headless `
 
 #### 一键复现全套实测矩阵与慢 SQL `EXPLAIN ANALYZE` 审计
 
+> **非空库/Redis 安全门禁说明**：`explain_audit.py` 与 `run_benchmark.py` 默认均会检查 MySQL 7 张业务表（`run_benchmark.py` 同时检查 Redis 业务前缀 `auth:`/`quota:`/`stream:`/`rl:`/`conc:`/`cb:` 等）是否为空；若检测到已有数据且未显式传入 `--force-clean`，脚本会立即拒绝执行且绝不清空既有数据。推荐在独立空的测试容器上运行，或确认可清空后显式附加 `--force-clean`。
+
 ```powershell
-# 在已启动 MySQL 8.0 + Redis 7 并执行 alembic upgrade head 的环境下：
+# 在已启动独立空的 MySQL 8.0 + Redis 7 并执行 alembic upgrade head 的环境下：
+conda activate fluxgate
 $env:PYTHONPATH = "$PWD\src;$PWD"
 
 # 实测 A：60,000+ 行多租户倾斜数据集下对比 0002 与 0003 复合索引的 EXPLAIN / EXPLAIN ANALYZE
 python scripts/explain_audit.py --rows 60000 --output benchmarks/results/explain_audit.json
 
 # 实测 B：自动拉起隔离网关 + 后台三 Worker + 主备 Mock 上游，运行四大实测套件并自动清理测试数据
-# （传 --quick 可在约 10~15s 内完成快速冒烟验证；不传 --quick 运行完整标准档）
+# （传 --quick 可在约 10~15s 内完成快速冒烟验证；非空测试库需显式附加 --force-clean）
 python scripts/run_benchmark.py --output benchmarks/results/latest_benchmark.json
 ```
 
@@ -461,21 +464,23 @@ python scripts/run_benchmark.py --output benchmarks/results/latest_benchmark.jso
 
 ## 代码检查与测试
 
-在 `fluxgate` Conda 环境下（或直接通过 `H:\Anaconda\envs\fluxgate\python.exe -m ...` 调用）：
+激活 `fluxgate` Conda 环境后执行：
 
 ```powershell
+conda activate fluxgate
+
 # 代码风格与格式检查
-ruff check .
-ruff format --check .
+python -m ruff check .
+python -m ruff format --check .
 
 # 静态类型检查（strict 模式，自动覆盖 src / tests / mock_upstream / benchmarks / scripts）
-mypy
+python -m mypy
 
 # 运行单元测试（无需启动 Docker 依赖）
-pytest -m "not integration and not e2e"
+python -m pytest -m "not integration and not e2e"
 
 # 运行集成与端到端测试（需先通过 dev_up.ps1 启动真实 MySQL 8.0 与 Redis 7；含官方 openai SDK 联调）
-pytest -m "integration or e2e"
+python -m pytest -m "integration or e2e"
 ```
 
 > **集成测试约定**：会话开始时自动 `alembic upgrade head`，用例间只按表 `DELETE` 业务数据、只清理测试使用的 Redis Key 前缀（`auth:`/`rl:`/`conc:`/`quota:`/`cb:`/`metrics:`/`stream:`/`channel:`/`test:`，不执行 `flushdb`），**不会**在结束时 `downgrade base`——跑完后本地库仍在 head 可直接启动网关；仅 `test_storage_and_migrations.py` 的迁移专项测试会回退/重建，并在结束后恢复到 head。连接串取自 `MYSQL_DSN` / `REDIS_URL`（CI 的 `integration` 作业使用 `services` 启动的 `mysql:8.0` 与 `redis:7`）。

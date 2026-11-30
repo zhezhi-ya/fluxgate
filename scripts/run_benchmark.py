@@ -7,7 +7,9 @@
 - ``python -m fluxgate.workers``（账务消费 + 日志批写 + 对账回收三合一后台进程）
 
 依次执行 4 大实测套件，将完整硬件/环境元数据与原始实测指标写入 JSON 报告（默认
-``benchmarks/results/latest_benchmark.json``），并在 ``finally`` 中终止子进程且清空压测数据。
+``benchmarks/results/latest_benchmark.json``）。启动前默认校验 MySQL 7 张业务表与 Redis 业务前缀为空
+（非空且未显式传入 ``--force-clean`` 时拒绝执行且不触碰原数据），仅在接管空存储或完成
+``--force-clean`` 清理后才会在 ``finally`` 中清理压测残留数据。
 """
 
 from __future__ import annotations
@@ -52,6 +54,8 @@ from cryptography.fernet import Fernet  # noqa: E402
 from redis.asyncio import Redis  # noqa: E402
 from redis.exceptions import ResponseError  # noqa: E402
 from sqlalchemy import func, select, text  # noqa: E402
+from sqlalchemy import inspect as sa_inspect  # noqa: E402
+from sqlalchemy.engine import Connection  # noqa: E402
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker  # noqa: E402
 
 from fluxgate.config import Settings  # noqa: E402
@@ -238,6 +242,10 @@ async def _wait_worker_ready(
     raise TimeoutError(f"Timed out waiting for workers ready file {ready_file}:\n{tail}")
 
 
+def _get_existing_tables(sync_conn: Connection) -> set[str]:
+    return set(sa_inspect(sync_conn).get_table_names())
+
+
 async def cleanup_benchmark_storage(engine: AsyncEngine, redis_client: Redis) -> None:
     """清空业务表压测数据与受测 Redis Key 前缀（保持迁移版本与无关数据不受影响）。"""
     async with engine.begin() as conn:
@@ -247,6 +255,99 @@ async def cleanup_benchmark_storage(engine: AsyncEngine, redis_client: Redis) ->
         keys = [k async for k in redis_client.scan_iter(match=f"{prefix}*", count=500)]
         if keys:
             await redis_client.delete(*keys)
+
+
+async def ensure_empty_or_clean_storage(
+    mysql_engine: AsyncEngine,
+    redis_client: Redis,
+    *,
+    force_clean: bool = False,
+) -> None:
+    """核验 7 张业务表已创建且 MySQL / Redis 业务前缀为空；非空无 ``--force-clean`` 时拒绝执行。"""
+    async with mysql_engine.connect() as conn:
+        existing_tables = await conn.run_sync(_get_existing_tables)
+
+    missing_tables = sorted(set(BUSINESS_TABLES) - existing_tables)
+    if missing_tables:
+        missing_details = ", ".join(missing_tables)
+        raise RuntimeError(
+            f"Missing required MySQL business tables ({missing_details}). "
+            "Please run 'alembic upgrade head' before running benchmarks."
+        )
+
+    non_empty_tables: dict[str, int] = {}
+    async with mysql_engine.connect() as conn:
+        for table in BUSINESS_TABLES:
+            count_val = await conn.scalar(text(f"SELECT COUNT(*) FROM {table}"))
+            row_count = int(count_val or 0)
+            if row_count > 0:
+                non_empty_tables[table] = row_count
+
+    non_empty_prefixes: dict[str, int] = {}
+    for prefix in REDIS_BENCH_PREFIXES:
+        key_count = 0
+        async for _ in redis_client.scan_iter(match=f"{prefix}*", count=500):
+            key_count += 1
+        if key_count > 0:
+            non_empty_prefixes[prefix] = key_count
+
+    if non_empty_tables or non_empty_prefixes:
+        if not force_clean:
+            parts: list[str] = []
+            if non_empty_tables:
+                tbl_str = ", ".join(f"{tbl}={cnt}" for tbl, cnt in sorted(non_empty_tables.items()))
+                parts.append(f"mysql_tables=[{tbl_str}]")
+            if non_empty_prefixes:
+                pfx_str = ", ".join(
+                    f"{pfx}*={cnt}" for pfx, cnt in sorted(non_empty_prefixes.items())
+                )
+                parts.append(f"redis_prefixes=[{pfx_str}]")
+            joined_details = "; ".join(parts)
+            raise RuntimeError(
+                f"Refusing to run benchmarks on non-empty storage ({joined_details}). "
+                "Use an isolated empty MySQL/Redis test container or pass --force-clean explicitly."
+            )
+        await cleanup_benchmark_storage(mysql_engine, redis_client)
+
+
+async def _run_locust_headless_subprocess(
+    cmd: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    duration_s: float,
+    grace_timeout_s: float = 30.0,
+) -> tuple[int, str, str]:
+    """异步执行 ``locust --headless``，超时或取消时强制强杀并等待回收，防止孤儿进程锁住 CSV。"""
+    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        cwd=str(_REPO_ROOT),
+        env=dict(env),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        creationflags=creationflags,
+    )
+    timeout_s = duration_s + grace_timeout_s
+    try:
+        async with asyncio.timeout(timeout_s):
+            stdout_bytes, stderr_bytes = await proc.communicate()
+    except TimeoutError as exc:
+        raise TimeoutError(
+            f"Locust headless subprocess timed out after {timeout_s:.1f}s (duration_s={duration_s})"
+        ) from exc
+    finally:
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                await asyncio.shield(proc.wait())
+
+    rc = proc.returncode if proc.returncode is not None else -1
+    return (
+        rc,
+        stdout_bytes.decode("utf-8", errors="replace"),
+        stderr_bytes.decode("utf-8", errors="replace"),
+    )
 
 
 def parse_prometheus_snapshot(raw_metrics: str) -> dict[str, Any]:
@@ -563,20 +664,16 @@ async def _run_suite_1_locust_ladder(
             str(csv_prefix),
             "--only-summary",
         ]
-        completed = await asyncio.to_thread(
-            subprocess.run,
+        rc, stdout_text, stderr_text = await _run_locust_headless_subprocess(
             cmd,
-            cwd=str(_REPO_ROOT),
             env=locust_env,
-            capture_output=True,
-            text=True,
-            check=False,
+            duration_s=duration_s,
         )
         stats_csv_path = Path(f"{csv_prefix}_stats.csv")
         if not stats_csv_path.is_file():
             raise RuntimeError(
-                f"Locust failed to generate {stats_csv_path} (rc={completed.returncode}):\n"
-                f"STDOUT:\n{completed.stdout[-2000:]}\nSTDERR:\n{completed.stderr[-2000:]}"
+                f"Locust failed to generate {stats_csv_path} (rc={rc}):\n"
+                f"STDOUT:\n{stdout_text[-2000:]}\nSTDERR:\n{stderr_text[-2000:]}"
             )
 
         summary = parse_locust_stats_csv(stats_csv_path)
@@ -585,7 +682,7 @@ async def _run_suite_1_locust_ladder(
         if summary.failure_count != 0:
             raise AssertionError(
                 f"Locust u={users} recorded {summary.failure_count} unexpected failures:\n"
-                f"STDERR:\n{completed.stderr[-2000:]}"
+                f"STDERR:\n{stderr_text[-2000:]}"
             )
 
         async with httpx.AsyncClient(base_url=gateway_url, timeout=10.0) as m_client:
@@ -597,7 +694,7 @@ async def _run_suite_1_locust_ladder(
             {
                 "users": users,
                 "duration_s": duration_s,
-                "locust_exit_code": completed.returncode,
+                "locust_exit_code": rc,
                 **summary.to_dict(),
                 "metrics_snapshot": metrics_snap,
             }
@@ -1402,6 +1499,7 @@ async def run_all_benchmarks(
     *,
     quick: bool = False,
     output_path: Path | None = None,
+    force_clean: bool = False,
 ) -> dict[str, Any]:
     """拉起隔离本地服务栈、依次运行 4 大实测套件、落盘 JSON 报告并完整清理压测状态。"""
     started_mono = time.perf_counter()
@@ -1410,6 +1508,7 @@ async def run_all_benchmarks(
     mysql_engine, session_factory = init_mysql(base_settings)
     redis_client: Redis = Redis.from_url(base_settings.redis_url, decode_responses=True)
     subprocesses: list[ManagedSubprocess] = []
+    storage_claimed = False
 
     try:
         async with mysql_engine.connect() as conn:
@@ -1421,7 +1520,12 @@ async def run_all_benchmarks(
             else "unknown"
         )
 
-        await cleanup_benchmark_storage(mysql_engine, redis_client)
+        await ensure_empty_or_clean_storage(
+            mysql_engine,
+            redis_client,
+            force_clean=force_clean,
+        )
+        storage_claimed = True
 
         with tempfile.TemporaryDirectory(
             prefix="fluxgate_bench_", ignore_cleanup_errors=True
@@ -1655,8 +1759,9 @@ async def run_all_benchmarks(
     finally:
         for managed in reversed(subprocesses):
             await asyncio.to_thread(_stop_managed_process, managed)
-        with contextlib.suppress(Exception):
-            await cleanup_benchmark_storage(mysql_engine, redis_client)
+        if storage_claimed:
+            with contextlib.suppress(Exception):
+                await cleanup_benchmark_storage(mysql_engine, redis_client)
         await redis_client.aclose()
         await close_mysql(mysql_engine)
 
@@ -1677,6 +1782,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Run fast smoke verification across all 4 suites (~10-15s)",
     )
     parser.add_argument(
+        "--force-clean",
+        action="store_true",
+        default=False,
+        help=(
+            "Delete existing rows and Redis business keys when target MySQL/Redis "
+            "is non-empty before running benchmarks"
+        ),
+    )
+    parser.add_argument(
         "--output",
         default=str(_REPO_ROOT / "benchmarks" / "results" / "latest_benchmark.json"),
         help="Output JSON report path (default: benchmarks/results/latest_benchmark.json)",
@@ -1688,7 +1802,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     """CLI 同步入口。"""
     args = build_arg_parser().parse_args(list(argv) if argv is not None else None)
     out_path = Path(str(args.output))
-    report = asyncio.run(run_all_benchmarks(quick=bool(args.quick), output_path=out_path))
+    report = asyncio.run(
+        run_all_benchmarks(
+            quick=bool(args.quick),
+            output_path=out_path,
+            force_clean=bool(args.force_clean),
+        )
+    )
     print(
         json.dumps(
             {
@@ -1708,6 +1828,7 @@ __all__ = [
     "SUITE1_MOCK_CONFIG",
     "build_arg_parser",
     "cleanup_benchmark_storage",
+    "ensure_empty_or_clean_storage",
     "main",
     "parse_prometheus_snapshot",
     "run_all_benchmarks",

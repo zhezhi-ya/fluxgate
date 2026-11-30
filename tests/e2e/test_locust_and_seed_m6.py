@@ -33,16 +33,72 @@ async def test_run_benchmark_quick_mode_end_to_end_and_clean_teardown(
     _schema: None,
     tmp_path: Path,
 ) -> None:
-    """端到端运行 ``run_benchmark.py --quick`` 并断言四大套件结果及存储零残留。"""
+    """端到端验证非空门禁、``--force-clean`` 显式清理及 ``run_benchmark.py --quick`` 四大套件。"""
     bench_json_path = tmp_path / "bench.json"
+    guarded_json_path = tmp_path / "guarded_should_not_exist.json"
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join([str(REPO_ROOT / "src"), str(REPO_ROOT)])
 
+    settings = Settings()
+    pre_engine = create_mysql_engine(settings)
+    pre_redis: Redis = Redis.from_url(settings.redis_url, decode_responses=True)
+    try:
+        # 预置哨兵业务数据与无关 Redis Key，验证未传 --force-clean 时拒绝执行且 finally 不误删原数据
+        async with pre_engine.begin() as conn:
+            for table in BUSINESS_TABLES:
+                await conn.execute(text(f"DELETE FROM {table}"))
+            await conn.execute(
+                text("INSERT INTO tenants (name, balance_micros) VALUES ('m6-guard-tenant', 777)")
+            )
+        await pre_redis.set("quota:balance:999999", "777")
+        await pre_redis.set("unrelated:keep_me", "safe_value")
+
+        guarded_completed = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "scripts" / "run_benchmark.py"),
+                "--quick",
+                "--output",
+                str(guarded_json_path),
+            ],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert guarded_completed.returncode != 0
+        assert "--force-clean" in guarded_completed.stderr
+        assert "tenants=1" in guarded_completed.stderr
+        assert "quota:*=1" in guarded_completed.stderr
+        assert not guarded_json_path.exists()
+
+        async with pre_engine.connect() as conn:
+            kept_rows = int(
+                (await conn.execute(text("SELECT COUNT(*) FROM tenants"))).scalar() or 0
+            )
+            kept_balance = int(
+                (
+                    await conn.execute(
+                        text("SELECT balance_micros FROM tenants WHERE name = 'm6-guard-tenant'")
+                    )
+                ).scalar()
+                or 0
+            )
+        assert kept_rows == 1
+        assert kept_balance == 777
+        assert await pre_redis.get("quota:balance:999999") == "777"
+    finally:
+        await pre_redis.aclose()
+        await close_mysql(pre_engine)
+
+    # 显式传入 --force-clean 后正常清库并完成全套端到端基准测试
     completed = subprocess.run(
         [
             sys.executable,
             str(REPO_ROOT / "scripts" / "run_benchmark.py"),
             "--quick",
+            "--force-clean",
             "--output",
             str(bench_json_path),
         ],
@@ -147,7 +203,9 @@ async def test_run_benchmark_quick_mode_end_to_end_and_clean_teardown(
         for prefix in REDIS_BENCH_PREFIXES_CHECK:
             leftover = [k async for k in redis_client.scan_iter(match=f"{prefix}*", count=200)]
             assert leftover == [], f"Redis prefix {prefix!r} has leftover keys: {leftover}"
+        assert await redis_client.get("unrelated:keep_me") == "safe_value"
     finally:
+        await redis_client.delete("unrelated:keep_me")
         await redis_client.aclose()
         await close_mysql(engine)
 

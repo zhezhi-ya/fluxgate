@@ -1,14 +1,17 @@
-"""请求审计日志仓储：批量落库、游标分页与按天/按模型聚合（对应 DEV_SPEC 6.5、6.6、6.11.3、7.1）。
+"""请求审计日志仓储：批量落库、游标分页与按天/按模型聚合（DEV_SPEC 6.5、6.6、6.11.3、6.12.1、7.1）。
 
 设计要点：
 1. ``bulk_insert`` 使用 SQLAlchemy ``insert(RequestLog).values(rows)`` 构造单条多值
    ``INSERT INTO request_logs (...) VALUES (...), ...`` 批量写入，仅白名单接收 ``request_logs``
    表的 15 个非自增列，避免任何流扩展字段穿透至 SQL 层。
-2. ``list_page`` 复用 ``WHERE id < cursor ORDER BY id DESC LIMIT limit + 1`` 游标分页。
+2. ``list_page`` 复用 ``WHERE id < cursor ORDER BY id DESC LIMIT limit + 1`` 游标分页；
+   租户请求日志游标分页无时间条件时命中 ``idx_reqlog_tenant_id_id (tenant_id ASC, id DESC)``，
+   消除 ``Using filesort``。
 3. ``aggregate_usage`` 将 ``start_date`` / ``end_date`` 转换为 UTC 半开时间区间
-   ``[start_dt, end_next_day_dt)``，精准命中 ``idx_tenant_created (tenant_id, created_at DESC)``
-   范围扫描（严禁在 ``WHERE`` 子句对 ``created_at`` 套 ``DATE()`` 函数），并在 ``SELECT`` /
-   ``GROUP BY`` / ``ORDER BY`` 中复用同一 ``CAST(created_at AS DATE)`` 表达式以严格兼容
+   ``[start_dt, end_next_day_dt)``（严禁在 ``WHERE`` 子句对 ``created_at`` 套 ``DATE()`` 函数）：
+   指定 ``tenant_id`` 命中 ``idx_tenant_created (tenant_id ASC, created_at DESC)`` 范围扫描，
+   全局跨租户命中 ``idx_reqlog_created_model (created_at ASC, model ASC)`` 范围扫描；并在
+   ``SELECT`` / ``GROUP BY`` / ``ORDER BY`` 中复用同一 ``CAST(created_at AS DATE)`` 表达式以严格兼容
    MySQL 8.0 ``ONLY_FULL_GROUP_BY``。
 """
 

@@ -1,11 +1,13 @@
-"""控制面账单流水、请求审计日志与按天/按模型统计报表接口（对应 DEV_SPEC 6.6、6.10.4、6.11.3、7.1）。
+"""控制面账单流水、请求日志与用量统计报表接口（DEV_SPEC 6.6、6.10.4、6.11.3、6.12.1、7.1）。
 
 路由约定：
 - 本模块不带 ``/admin`` 前缀，由 ``fluxgate.api.admin`` 聚合器统一附加 ``prefix="/admin"``
   与管理员鉴权依赖，并使用 ``AdminAPIRoute`` 支持路由匹配后填充 ``tenant_id`` 审计字段。
-- 游标分页查询统一走 ``WHERE id < cursor ORDER BY id DESC LIMIT limit + 1``。
-- 用量聚合报表将 ``start_date`` / ``end_date`` 转写为 UTC 半开区间 ``[start_dt, end_next_day_dt)``，
-  精准命中 ``idx_tenant_created`` 范围扫描。
+- 游标分页查询统一走 ``WHERE id < cursor ORDER BY id DESC LIMIT limit + 1``：
+  租户账单分页带 ``change_type`` 命中 ``idx_tenant_type_id``（无 ``change_type`` 命中
+  ``idx_tenant_id_id``）；租户请求日志游标分页无时间条件命中 ``idx_reqlog_tenant_id_id``。
+- 用量聚合报表将 ``start_date`` / ``end_date`` 转写为 UTC 半开区间 ``[start_dt, end_next_day_dt)``：
+  指定 ``tenant_id`` 命中 ``idx_tenant_created``，全局跨租户命中 ``idx_reqlog_created_model``。
 """
 
 from datetime import UTC, date, datetime

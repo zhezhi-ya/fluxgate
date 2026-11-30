@@ -9,11 +9,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import importlib.util
 import json
 import os
 import subprocess
 import sys
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +54,22 @@ def _load_seed_demo_module() -> Any:
         return cached
     spec = importlib.util.spec_from_file_location(
         module_name, REPO_ROOT / "scripts" / "seed_demo.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _load_run_benchmark_module() -> Any:
+    """按文件路径加载 ``scripts/run_benchmark.py`` 以直接单测门禁与子进程超时回收逻辑。"""
+    module_name = "_fluxgate_test_run_benchmark_cli"
+    cached = sys.modules.get(module_name)
+    if cached is not None:
+        return cached
+    spec = importlib.util.spec_from_file_location(
+        module_name, REPO_ROOT / "scripts" / "run_benchmark.py"
     )
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -564,3 +583,214 @@ async def test_seed_slash_model_and_locust_stream_rejection_drains_socket() -> N
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+# ============================================================================
+# 5. run_benchmark 非空库/Redis 安全门禁与 Locust 子进程超时/取消回收测试
+# ============================================================================
+
+
+class _ScalarResult:
+    def __init__(self, value: Any) -> None:
+        self._value = value
+
+    def scalar(self) -> Any:
+        return self._value
+
+
+class _FakeAsyncConn:
+    def __init__(self, engine: _FakeMysqlEngine) -> None:
+        self._engine = engine
+
+    async def run_sync(self, _fn: Any) -> set[str]:
+        return set(self._engine.existing_tables)
+
+    async def scalar(self, clause: Any) -> int:
+        sql_str = str(clause)
+        for tbl in self._engine.existing_tables:
+            if f"FROM {tbl}" in sql_str:
+                return self._engine.table_counts.get(tbl, 0)
+        return 0
+
+    async def execute(self, clause: Any) -> _ScalarResult:
+        sql_str = str(clause)
+        if "SELECT VERSION()" in sql_str:
+            return _ScalarResult("8.0.46-fake")
+        if sql_str.startswith("DELETE FROM "):
+            tbl = sql_str.removeprefix("DELETE FROM ").strip()
+            self._engine.delete_calls.append(tbl)
+            self._engine.table_counts[tbl] = 0
+        return _ScalarResult(None)
+
+
+class _FakeMysqlEngine:
+    def __init__(
+        self,
+        existing_tables: set[str],
+        table_counts: dict[str, int] | None = None,
+    ) -> None:
+        self.existing_tables = set(existing_tables)
+        self.table_counts: dict[str, int] = dict(table_counts or {})
+        self.delete_calls: list[str] = []
+        self.disposed = False
+
+    @contextlib.asynccontextmanager
+    async def connect(self) -> AsyncIterator[_FakeAsyncConn]:
+        yield _FakeAsyncConn(self)
+
+    @contextlib.asynccontextmanager
+    async def begin(self) -> AsyncIterator[_FakeAsyncConn]:
+        yield _FakeAsyncConn(self)
+
+
+class _FakeRedisClient:
+    def __init__(self, keys: set[str] | None = None) -> None:
+        self.keys: set[str] = set(keys or set())
+        self.delete_calls: list[tuple[str, ...]] = []
+        self.closed = False
+
+    async def info(self, _section: str) -> dict[str, str]:
+        return {"redis_version": "7.4.12-fake"}
+
+    async def scan_iter(self, *, match: str, count: int = 500) -> AsyncIterator[str]:
+        assert count > 0
+        prefix = match.removesuffix("*")
+        for key in sorted(list(self.keys)):
+            if key.startswith(prefix):
+                yield key
+
+    async def delete(self, *names: str) -> int:
+        self.delete_calls.append(tuple(names))
+        removed = 0
+        for name in names:
+            if name in self.keys:
+                self.keys.remove(name)
+                removed += 1
+        return removed
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def test_run_benchmark_arg_parser_exposes_force_clean_flag() -> None:
+    bench_mod = _load_run_benchmark_module()
+    parser = bench_mod.build_arg_parser()
+
+    default_args = parser.parse_args([])
+    assert default_args.force_clean is False
+    assert default_args.quick is False
+
+    forced_args = parser.parse_args(["--quick", "--force-clean"])
+    assert forced_args.force_clean is True
+    assert forced_args.quick is True
+
+
+async def test_ensure_empty_or_clean_storage_rejects_missing_tables_and_non_empty_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证缺表报错、非空无 --force-clean 拒绝且不误删原数据、传 --force-clean 正常清理。"""
+    bench_mod = _load_run_benchmark_module()
+    all_tables = set(bench_mod.BUSINESS_TABLES)
+
+    # 1) 缺少业务表：提示 alembic upgrade head，不触发任何清理
+    missing_engine = _FakeMysqlEngine(all_tables - {"request_logs"})
+    empty_redis = _FakeRedisClient()
+    with pytest.raises(RuntimeError, match="alembic upgrade head"):
+        await bench_mod.ensure_empty_or_clean_storage(
+            missing_engine, empty_redis, force_clean=False
+        )
+    assert missing_engine.delete_calls == []
+
+    # 2) MySQL 非空且未传 --force-clean：报错列出表名且保留原有行
+    dirty_mysql = _FakeMysqlEngine(all_tables, {"tenants": 2, "api_keys": 3})
+    with pytest.raises(RuntimeError, match=r"tenants=2") as exc_mysql:
+        await bench_mod.ensure_empty_or_clean_storage(dirty_mysql, empty_redis, force_clean=False)
+    assert "--force-clean" in str(exc_mysql.value)
+    assert dirty_mysql.delete_calls == []
+    assert dirty_mysql.table_counts["tenants"] == 2
+
+    # 3) Redis 业务前缀非空且未传 --force-clean：报错列出前缀且保留原有 Key
+    clean_mysql = _FakeMysqlEngine(all_tables)
+    dirty_redis = _FakeRedisClient({"quota:balance:1", "auth:apikey:abc", "other:keep"})
+    with pytest.raises(RuntimeError, match=r"quota:\*=1") as exc_redis:
+        await bench_mod.ensure_empty_or_clean_storage(clean_mysql, dirty_redis, force_clean=False)
+    assert "auth:*=1" in str(exc_redis.value)
+    assert "--force-clean" in str(exc_redis.value)
+    assert dirty_redis.delete_calls == []
+    assert "quota:balance:1" in dirty_redis.keys
+
+    # 4) run_all_benchmarks 端到端守卫：门禁拒绝退出时 finally 绝不执行 cleanup_benchmark_storage
+    guarded_mysql = _FakeMysqlEngine(all_tables, {"tenants": 1})
+    guarded_redis = _FakeRedisClient({"stream:billing_ledger", "other:keep"})
+
+    async def _fake_close_mysql(eng: Any) -> None:
+        eng.disposed = True
+
+    monkeypatch.setattr(bench_mod, "init_mysql", lambda _s: (guarded_mysql, object()))
+    monkeypatch.setattr(bench_mod.Redis, "from_url", lambda *_a, **_kw: guarded_redis)
+    monkeypatch.setattr(bench_mod, "close_mysql", _fake_close_mysql)
+
+    with pytest.raises(RuntimeError, match="--force-clean"):
+        await bench_mod.run_all_benchmarks(quick=True, force_clean=False)
+
+    assert guarded_mysql.delete_calls == []
+    assert guarded_mysql.table_counts["tenants"] == 1
+    assert guarded_redis.delete_calls == []
+    assert "stream:billing_ledger" in guarded_redis.keys
+    assert guarded_redis.closed is True
+    assert guarded_mysql.disposed is True
+
+    # 5) 显式传入 force_clean=True：清理全部 7 张业务表与受测 Redis 前缀，保留无关 Key
+    await bench_mod.ensure_empty_or_clean_storage(guarded_mysql, guarded_redis, force_clean=True)
+    assert guarded_mysql.table_counts["tenants"] == 0
+    assert len(guarded_mysql.delete_calls) == len(all_tables)
+    assert guarded_redis.keys == {"other:keep"}
+
+
+async def test_locust_headless_subprocess_kills_and_reaps_on_timeout_and_cancel(
+    tmp_path: Path,
+) -> None:
+    """验证超时或协程取消时强杀并等待子进程退出，立即释放被占用的临时 CSV 文件句柄。"""
+    bench_mod = _load_run_benchmark_module()
+    hold_script = (
+        "import pathlib, sys, time; "
+        "f = open(pathlib.Path(sys.argv[1]), 'w', encoding='utf-8'); "
+        "f.write('locked'); f.flush(); "
+        "print('ready', flush=True); "
+        "time.sleep(60)"
+    )
+
+    # 1) 超时路径：duration_s + grace_timeout_s 到期后抛出 TimeoutError 并强杀释放文件锁
+    locked_csv_timeout = tmp_path / "timeout_locked_stats.csv"
+    with pytest.raises(TimeoutError, match="Locust headless subprocess timed out"):
+        await bench_mod._run_locust_headless_subprocess(
+            [sys.executable, "-c", hold_script, str(locked_csv_timeout)],
+            env=os.environ,
+            duration_s=0.05,
+            grace_timeout_s=0.15,
+        )
+    if locked_csv_timeout.exists():
+        locked_csv_timeout.unlink()
+    assert not locked_csv_timeout.exists()
+
+    # 2) 取消路径：外部 task.cancel() 中断时 finally 同样强杀回收子进程并释放文件锁
+    locked_csv_cancel = tmp_path / "cancel_locked_stats.csv"
+    task = asyncio.create_task(
+        bench_mod._run_locust_headless_subprocess(
+            [sys.executable, "-c", hold_script, str(locked_csv_cancel)],
+            env=os.environ,
+            duration_s=10.0,
+            grace_timeout_s=30.0,
+        )
+    )
+    deadline = asyncio.get_running_loop().time() + 5.0
+    while not locked_csv_cancel.exists() and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.02)
+    assert locked_csv_cancel.exists()
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    locked_csv_cancel.unlink()
+    assert not locked_csv_cancel.exists()

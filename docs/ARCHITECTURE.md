@@ -207,13 +207,13 @@ M3 限流模块（`Lease`）与 M4 计费模块（`Reservation`）都需要管�
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Acquired: Limiter.acquire() 成功\n(_stopped=False, _release_claimed=False)
+    [*] --> Acquired: Limiter.acquire() 成功 (_stopped=False, _release_claimed=False)
 
-    Acquired --> ReleasedByLimiter: prefreeze 前异常 (404 / 503 / 402)\n调用 lease.release(est_tokens)\n(_stopped=True, _release_claimed=True)\n执行 rate_limit_release.lua 全额回补
+    Acquired --> ReleasedByLimiter: prefreeze 前异常调 lease.release(est_tokens) 走 rate_limit_release.lua 全额回补
 
-    Acquired --> HandedOff: prefreeze 成功瞬间同步调用\nlease.handoff_to_settlement()\n(_stopped=False, _release_claimed=True)\n续租继续运行，释放权移交结算层
+    Acquired --> HandedOff: prefreeze 成功同步调 lease.handoff_to_settlement() 移交释放权 (_stopped=False, _release_claimed=True)
 
-    HandedOff --> SettledByLua: 正常结束 / 断连 / 首包前失败 / 中断\nlease.release(0) 仅置 _stopped=True 停续租\n由 quota_settle.lua 或 quota_reclaim.lua\n以 DEL reservation == 1 为唯一门控执行释放与回补
+    HandedOff --> SettledByLua: 结束/断连/超时由 quota_settle.lua 或 quota_reclaim.lua 凭 DEL reservation == 1 唯一门控释放回补
 
     ReleasedByLimiter --> [*]
     SettledByLua --> [*]
@@ -262,10 +262,11 @@ sequenceDiagram
 
     Admin->>DB: 3. UPDATE api_keys SET is_active = false COMMIT
     Admin->>R: 4. EVALSHA auth_invalidate.lua
-    Note over R: 原子执行三步 (取当前 Redis TIME = 1050ms)：\n① DEL auth:apikey:{h}\n② SET auth:inval:{h} "1050" EX 60 (墓碑)\n③ PUBLISH channel:cache_invalidate
+    Note over R: 原子执行三步 (取当前 Redis TIME = 1050ms)
+    Note over R: ① DEL auth:apikey:{h} · ② SET auth:inval:{h} "1050" EX 60 · ③ PUBLISH channel:cache_invalidate
 
     GW1->>R: 5. EVALSHA auth_cache_fill.lua (携带 t0 = 1000ms)
-    Note over R: 校验墓碑 tomb_ms(1050) >= t0(1000)！\n判定回源读取早于失效事件 -> 拒绝写入返回 0
+    Note over R: 校验墓碑 tomb_ms(1050) >= t0(1000)，判定回源读取早于失效事件，拒绝写入并返回 0
     R-->>GW1: 返回 0 (被墓碑拦截)
     GW1->>GW1: 放弃写入 L1 (配合本进程 _inval_seq 序号双重拦截)
 ```
@@ -358,18 +359,18 @@ $$\underbrace{\text{MySQL.balance}_T}_{\text{持久化真相源}} - \underbrace{
 stateDiagram-v2
     [*] --> CLOSED: 初始态 (epoch = 0)
 
-    CLOSED --> CLOSED: 请求成功 / 客户端 4xx (忽略)\n或跨周期旧 epoch 慢失败 (丢弃)
-    CLOSED --> OPEN: 窗口 cb_window_seconds(60s) 内\n可重试失败 ZCARD >= threshold(5)\n原子执行 epoch += 1, 设 open_until_ms
+    CLOSED --> CLOSED: 请求成功 / 客户端 4xx 忽略 / 跨周期旧 epoch 慢失败丢弃
+    CLOSED --> OPEN: 60s 窗口内可重试失败 ZCARD >= threshold(5)，原子执行 epoch += 1 并设 open_until_ms
 
-    OPEN --> OPEN: now_ms < open_until_ms\ncb_acquire 立即拒绝并返回 retry_after_ms
+    OPEN --> OPEN: now_ms < open_until_ms，cb_acquire 立即拒绝并返回 retry_after_ms
 
-    OPEN --> HALF_OPEN: now_ms >= open_until_ms\ncb_acquire 原子切换并授予唯一探测锁\n(probe_id = attempt_id, probe_expires_at_ms)
+    OPEN --> HALF_OPEN: now_ms >= open_until_ms，cb_acquire 原子切换并授予唯一 probe_id 探测租约
 
-    HALF_OPEN --> HALF_OPEN: 其他并发请求见 probe 未过期 -> 快速跳过\n或探测遇客户端 4xx / 断连 / PoolTimeout -> abort_probe 释放锁\n或探测进程崩溃超时 -> 下一请求自动接管新 probe_id
+    HALF_OPEN --> HALF_OPEN: 并发请求见探测锁占用快速跳过 / 非渠道故障 abort_probe 释锁 / 进程崩溃超时自动接管
 
-    HALF_OPEN --> CLOSED: 唯一探测请求首包成功 (cb_record success)\nepoch += 1, DEL cb:failures, 清空 probe_id
+    HALF_OPEN --> CLOSED: 唯一探测首包成功 (cb_record success)，epoch += 1 并清空失败窗口与 probe_id
 
-    HALF_OPEN --> OPEN: 唯一探测请求发生上游故障 (cb_record failure)\nepoch += 1, 重置冷却期 open_until_ms
+    HALF_OPEN --> OPEN: 唯一探测发生上游故障 (cb_record failure)，epoch += 1 并重置 open_until_ms
 ```
 
 3. **三大防坑机制**：

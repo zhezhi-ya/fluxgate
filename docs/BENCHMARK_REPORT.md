@@ -65,8 +65,12 @@
 
 ### 1.4 一键可复现命令
 
+> **安全门禁提示**：`scripts/explain_audit.py` 与 `scripts/run_benchmark.py` 在入口处均内置了非空存储保护门禁（核验 MySQL 7 张业务表存在且行数为空，`run_benchmark.py` 同时核验 Redis `auth:`/`quota:`/`stream:`/`rl:`/`conc:`/`cb:` 等业务前缀无残留）。请像下方示例一样使用独立的空测试容器运行；若复用已有数据的本地测试库并确认允许清空，需显式传入 `--force-clean`。
+
 ```powershell
-# 1. 启动隔离的 MySQL 8.0 与 Redis 7 容器并完成 Alembic 迁移
+conda activate fluxgate
+
+# 1. 启动隔离的空 MySQL 8.0 与 Redis 7 容器并完成 Alembic 迁移
 $env:MYSQL_HOST_PORT = "23376"
 $env:REDIS_HOST_PORT = "26449"
 docker compose -p fluxgate_m6_bench up -d --wait mysql redis
@@ -74,15 +78,15 @@ docker compose -p fluxgate_m6_bench up -d --wait mysql redis
 $env:MYSQL_DSN = "mysql+asyncmy://fluxgate:fluxgate@127.0.0.1:23376/fluxgate?charset=utf8mb4"
 $env:REDIS_URL = "redis://127.0.0.1:26449/0"
 $env:PYTHONPATH = "$PWD\src;$PWD"
-H:\Anaconda\envs\fluxgate\python.exe -m alembic upgrade head
+python -m alembic upgrade head
 
 try {
     # 2. 串行执行实测 A：60,000+ 行倾斜数据集 EXPLAIN / EXPLAIN ANALYZE 前后对比审计
-    H:\Anaconda\envs\fluxgate\python.exe scripts/explain_audit.py `
+    python scripts/explain_audit.py `
         --rows 60000 --output benchmarks/results/explain_audit.json
 
     # 3. 串行执行实测 B：标准档全链路 Locust 阶梯压测 + 限流 + 零超扣 + 故障转移熔断套件
-    H:\Anaconda\envs\fluxgate\python.exe scripts/run_benchmark.py `
+    python scripts/run_benchmark.py `
         --output benchmarks/results/latest_benchmark.json
 } finally {
     # 4. 完整销毁压测隔离容器、网络与数据卷
@@ -248,6 +252,8 @@ $$\text{InitialBalance}_i - \text{MySQL.balance}_i = \sum \text{QuotaLedgers}_{\
 | **Q3：低频租户请求日志游标分页**<br/>目标索引 `idx_reqlog_tenant_id_id` | `0003` (后) | `range` | **`idx_reqlog_tenant_id_id`** | `30` (`100.0%`) | **`Using index condition`（零 `filesort`）** | **`21`** | `0.0143` | **`0.0335 ms`** | **`1.81x`**（首行 **`4.11x`**） |
 | **Q4：全局跨租户按天按模型聚合报表**<br/>最近 2 天半开时间窗 `GROUP BY day, model` | `0002` (前) | `ALL` | `NULL`（全表扫描） | `59,606` (`11.11%`) | `Using where; Using temporary; Using filesort` | `60,050` | `12.3000` | **`12.3000 ms`** | — |
 | **Q4：全局跨租户按天按模型聚合报表**<br/>目标索引 `idx_reqlog_created_model` | `0003` (后) | `range` | **`idx_reqlog_created_model`** | **`4,004`** (`100.0%`) | `Using index condition; Using temporary; Using filesort` | **`4,004`** | `3.7100` | **`3.7100 ms`** | **`3.32x`**（扫描行降 **`93.33%`**） |
+
+> 注：表中 `Speedup`（对应 `explain_audit.json` 的 `speedup_x`）基于未四舍五入的原始 `EXPLAIN ANALYZE` 树微秒级中位数耗时计算（如 Q1 调优后原始耗时 `0.00683 ms`，`28.1 / 0.00683 = 4,114.20x`），表格中的 `first_ms` 与 `actual_ms` 展示保留 4 位小数（如 `0.0068 ms`）。
 
 ### 6.3 `EXPLAIN ANALYZE` 原始物理算子对比与 B+ 树调优原理解析
 

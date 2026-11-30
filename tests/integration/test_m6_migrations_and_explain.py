@@ -126,7 +126,12 @@ async def test_migration_0003_round_trip_preserves_data_and_matches_statistics()
                 {"ts": datetime(2026, 11, 30, 10, 0, 0)},
             )
 
-        # 1) 0002 -> 0003
+        # 0) 离线核验 0003 迁移显式生成的 Online DDL 含 ALGORITHM=INPLACE LOCK=NONE
+        sql_proc = run_alembic("upgrade", f"{REV_BEFORE}:{REV_AFTER}", "--sql")
+        assert "ALGORITHM=INPLACE LOCK=NONE" in sql_proc.stdout
+        assert sql_proc.stdout.count("ALGORITHM=INPLACE LOCK=NONE") == 3
+
+        # 1) 0002 -> 0003（真实 MySQL 8.0 执行带数据的 Online DDL 创建复合降序索引）
         run_alembic("upgrade", REV_AFTER)
         idx_at_0003 = await _fetch_statistics_indexes()
         for key, expected_spec in {**BASE_M2_INDEXES, **M6_NEW_INDEXES}.items():

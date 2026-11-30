@@ -127,11 +127,17 @@ def test_migration_0003_offline_upgrade_and_downgrade_sql() -> None:
     up_sql = up_buf.getvalue()
 
     assert (
-        "CREATE INDEX idx_tenant_type_id ON quota_ledgers (tenant_id, change_type, id DESC)"
-        in up_sql
+        "CREATE INDEX idx_tenant_type_id ON quota_ledgers (tenant_id, change_type, id DESC) "
+        "ALGORITHM=INPLACE LOCK=NONE" in up_sql
     )
-    assert "CREATE INDEX idx_reqlog_tenant_id_id ON request_logs (tenant_id, id DESC)" in up_sql
-    assert "CREATE INDEX idx_reqlog_created_model ON request_logs (created_at, model)" in up_sql
+    assert (
+        "CREATE INDEX idx_reqlog_tenant_id_id ON request_logs (tenant_id, id DESC) "
+        "ALGORITHM=INPLACE LOCK=NONE" in up_sql
+    )
+    assert (
+        "CREATE INDEX idx_reqlog_created_model ON request_logs (created_at, model) "
+        "ALGORITHM=INPLACE LOCK=NONE" in up_sql
+    )
 
     down_buf = io.StringIO()
     cfg.output_buffer = down_buf
