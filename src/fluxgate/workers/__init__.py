@@ -1,4 +1,4 @@
-"""后台异步消费与对账 Worker 包（对应 DEV_SPEC 第 3、5、6.3、6.5、6.10.4 节）。
+"""后台异步消费、日志批写与对账 Worker 包（对应 DEV_SPEC 第 3、5、6.3、6.5、6.10.4、6.11.3 节）。
 
 将进程编排逻辑置于包级模块，使 ``python -m fluxgate.workers`` 执行 ``__main__.py`` 时不会触发
 ``sys.modules`` 预加载 ``RuntimeWarning``。
@@ -36,10 +36,19 @@ from fluxgate.workers.billing_consumer import (
     compute_safe_trim_minid,
     parse_billing_message,
 )
+from fluxgate.workers.log_batch_writer import (
+    LOG_GROUP_NAME,
+    LOG_STREAM_KEY,
+    InvalidLogMessageError,
+    LogBatchWriter,
+    LogWriterBatchStats,
+    parse_request_log_message,
+)
 from fluxgate.workers.reconciler import (
     QUOTA_RECLAIM_SCRIPT,
     QUOTA_REPAIR_BALANCE_SCRIPT,
     RECONCILER_LOCK_KEY,
+    RECONCILER_METRICS_KEY,
     Reconciler,
     ReconcileRunStats,
     TenantRedisFingerprint,
@@ -66,8 +75,24 @@ def _remove_ready_file(path: Path) -> None:
 
 
 def _create_stream_reader_redis(settings: Settings) -> Redis:
-    """为 ``XREADGROUP BLOCK`` 创建独立连接池，防止长阻塞被 ``redis_socket_timeout`` 误中断。"""
+    """为账务 ``XREADGROUP BLOCK`` 创建独立连接池，防止长阻塞被 ``redis_socket_timeout`` 误中断。"""
     min_socket_timeout = settings.billing_block_ms / 1000.0 + 5.0
+    effective_socket_timeout = max(settings.redis_socket_timeout, min_socket_timeout)
+    pool_timeout = min(settings.redis_socket_timeout, POOL_WAIT_TIMEOUT_CAP_SECONDS)
+    pool = BlockingConnectionPool.from_url(
+        settings.redis_url,
+        max_connections=4,
+        timeout=pool_timeout,
+        socket_timeout=effective_socket_timeout,
+        socket_connect_timeout=settings.redis_socket_connect_timeout,
+        decode_responses=True,
+    )
+    return create_redis_client(settings, pool=pool)
+
+
+def _create_log_stream_reader_redis(settings: Settings) -> Redis:
+    """为 ``LogBatchWriter`` 的 ``XREADGROUP BLOCK`` 创建独立连接池，与账务消费连接池隔离。"""
+    min_socket_timeout = settings.log_writer_flush_interval_ms / 1000.0 + 5.0
     effective_socket_timeout = max(settings.redis_socket_timeout, min_socket_timeout)
     pool_timeout = min(settings.redis_socket_timeout, POOL_WAIT_TIMEOUT_CAP_SECONDS)
     pool = BlockingConnectionPool.from_url(
@@ -147,7 +172,7 @@ async def run_workers(
     stop_event: asyncio.Event | None = None,
     install_signals: bool = True,
 ) -> None:
-    """初始化存储资源并并发运行 ``BillingConsumer`` 与 ``Reconciler``，直至收到停机信号。"""
+    """初始化存储资源并并发运行 ``BillingConsumer``、``LogBatchWriter`` 与 ``Reconciler``。"""
     cfg = settings if settings is not None else get_settings()
     setup_logging(cfg.log_level)
 
@@ -161,6 +186,7 @@ async def run_workers(
     mysql_engine, session_factory = init_mysql(cfg)
     redis_client = init_redis(cfg)
     stream_redis = _create_stream_reader_redis(cfg)
+    log_stream_redis = _create_log_stream_reader_redis(cfg)
 
     try:
         registry = get_lua_registry(redis_client)
@@ -173,6 +199,15 @@ async def run_workers(
             stream_redis=stream_redis,
         )
         await consumer.ensure_group()
+
+        log_writer = LogBatchWriter(
+            session_factory,
+            redis_client,
+            cfg,
+            stream_redis=log_stream_redis,
+        )
+        await log_writer.ensure_group()
+
         reconciler = Reconciler(
             session_factory,
             redis_client,
@@ -186,23 +221,34 @@ async def run_workers(
             extra={
                 "event": "workers_started",
                 "consumer_name": consumer.consumer_name,
+                "log_writer_consumer_name": log_writer.consumer_name,
                 "billing_batch_size": cfg.billing_stream_batch_size,
                 "billing_block_ms": cfg.billing_block_ms,
                 "billing_claim_idle_ms": cfg.billing_claim_idle_ms,
+                "log_writer_batch_size": cfg.log_writer_batch_size,
+                "log_writer_flush_interval_ms": cfg.log_writer_flush_interval_ms,
                 "reconciler_interval_seconds": cfg.reconciler_interval_seconds,
             },
         )
 
         consumer_task = asyncio.create_task(consumer.run(stopper), name="fluxgate-billing-consumer")
+        log_writer_task = asyncio.create_task(
+            log_writer.run(stopper),
+            name="fluxgate-log-batch-writer",
+        )
         reconciler_task = asyncio.create_task(reconciler.run(stopper), name="fluxgate-reconciler")
 
         done, pending = await asyncio.wait(
-            {consumer_task, reconciler_task},
+            {consumer_task, log_writer_task, reconciler_task},
             return_when=asyncio.FIRST_COMPLETED,
         )
 
         stopper.set()
-        drain_timeout = max(10.0, cfg.billing_block_ms / 1000.0 + 5.0)
+        drain_timeout = max(
+            10.0,
+            cfg.billing_block_ms / 1000.0 + 5.0,
+            cfg.log_writer_flush_interval_ms / 1000.0 + 5.0,
+        )
         if pending:
             _done_rest, still_pending = await asyncio.wait(pending, timeout=drain_timeout)
             for task in still_pending:
@@ -222,6 +268,7 @@ async def run_workers(
     finally:
         _remove_ready_file(ready_path)
         restore_signals()
+        await close_redis(log_stream_redis)
         await close_redis(stream_redis)
         await close_redis(redis_client)
         await close_mysql(mysql_engine)
@@ -236,13 +283,19 @@ __all__ = [
     "BILLING_DLQ_STREAM_KEY",
     "BILLING_GROUP_NAME",
     "BILLING_STREAM_KEY",
+    "LOG_GROUP_NAME",
+    "LOG_STREAM_KEY",
     "QUOTA_RECLAIM_SCRIPT",
     "QUOTA_REPAIR_BALANCE_SCRIPT",
     "RECONCILER_LOCK_KEY",
+    "RECONCILER_METRICS_KEY",
     "WORKER_READY_FILENAME",
     "BillingConsumer",
     "ConsumerBatchStats",
     "InvalidBillingMessageError",
+    "InvalidLogMessageError",
+    "LogBatchWriter",
+    "LogWriterBatchStats",
     "ParsedBillingMessage",
     "ReconcileRunStats",
     "Reconciler",
@@ -252,5 +305,6 @@ __all__ = [
     "install_signal_handlers",
     "main",
     "parse_billing_message",
+    "parse_request_log_message",
     "run_workers",
 ]

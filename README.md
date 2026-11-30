@@ -144,9 +144,9 @@ curl http://127.0.0.1:8001/mock/stats
 curl -X POST http://127.0.0.1:8001/mock/reset
 ```
 
-### 5. 数据面、多级缓存鉴权、多维原子限流与流式预冻结计费（M2 ~ M4）
+### 5. 数据面、多级缓存鉴权、多维原子限流、流式预冻结计费与高可用路由熔断（M2 ~ M5）
 
-网关数据面提供兼容 OpenAI Chat Completions 协议的同步/SSE 流式代理、多级缓存鉴权、多维原子限流，以及零超扣预冻结与多退少补流式计费（契约见 `DEV_SPEC.md` 6.8 ~ 6.10）；分布式熔断与首包前故障转移在 M5 提供。
+网关数据面提供兼容 OpenAI Chat Completions 协议的同步/SSE 流式代理、多级缓存鉴权、多维原子限流、零超扣预冻结与多退少补流式计费，以及基于优先级的加权路由、分布式三态熔断器与首包前跨渠道故障转移（契约见 `DEV_SPEC.md` 6.8 ~ 6.11）。
 
 #### 接口与调用方式
 
@@ -219,6 +219,23 @@ curl -X POST http://127.0.0.1:8001/mock/reset
   - `GET /admin/tenants/{tenant_id}/ledgers`：查询指定租户的资金变动流水（租户不存在返回 `404`），支持可选 `change_type`（`RECHARGE` / `CONSUME` / `ADJUST`）、`cursor`（上一页 `next_cursor`，走 `WHERE id < cursor ORDER BY id DESC` 精准命中 `idx_tenant_id_id`）与 `limit`（默认 `20`，范围 `1..100`），返回 `{items, next_cursor, has_more}`。
   - `GET /admin/ledgers`：全局资金流水游标分页查询，支持可选 `tenant_id`、`change_type`、`cursor`、`limit` 过滤。
 
+#### 加权优先级路由、分布式三态熔断与首包前故障转移（M5，`DEV_SPEC.md` 6.11.1 ~ 6.11.2）
+
+- **优先级分组与组内无放回加权随机（`core/router/load_balancer.py`）**：
+  - 单次 JOIN 查询加载所有 `is_enabled=true` 且映射了目标 `logical_model` 的候选渠道后**立即归还 MySQL 会话**（流式透传与重试期间零 DB 连接占用）；无候选渠道返回 `404 model_not_found`。
+  - 候选集按 `priority ASC`（数值越小优先级越高）分组，同组内按 `max(weight, 0)` 无放回加权随机生成故障转移序列（同组权重全为 `0` 时自动退化为均匀等权）。
+  - **单次预冻结、共享 `Reservation`**：无论首包前跨渠道切换多少次，`Limiter.acquire` 与 `QuotaManager.prefreeze` 均**只执行一次**，结算时统一将最终命中的 `channel_id`（全熔断拦截时为 `None`）与 `fallback_count` 写回同一 `Reservation` 原子结算。
+- **分布式三态熔断器（`core/router/circuit_breaker.py` + `cb_acquire.lua` / `cb_record.lua`）**：
+  - 状态存储于 `cb:channel:{channel_id}`（Hash）与滑动窗口失败集 `cb:failures:{channel_id}`（ZSET），时间戳统一取自 Lua `redis.call('TIME')` 并带 `epoch` 防跨周期滞后慢请求误伤：
+    1. **`CLOSED`**：放行请求；可重试上游失败写入 `CB_WINDOW_SECONDS`（默认 `60s`）滑动窗口，窗口内失败次数达到 `CB_FAILURE_THRESHOLD`（默认 `5`）时原子切换为 `OPEN`。
+    2. **`OPEN`**：在 `CB_OPEN_COOLDOWN_SECONDS`（默认 `30s`）冷却期内直接拒绝并跳过该渠道（不消耗重试次数、不递增 `fallback_count`）。
+    3. **`HALF_OPEN`**：冷却到期后经 `cb_acquire.lua` 原子授予**全局唯一探测请求**（带探测租约防进程崩溃死锁）；探测成功则重置回 `CLOSED` 并清空失败窗口，可重试失败则重新进入 `OPEN`；若探测遇到客户端 `4xx` 或客户端主动断连，调用 `abort_probe` 释放探测名额且不计失败。
+  - **Redis 故障降级**：熔断器作为可用性治理层，当 Redis 超时/不可用时自动转入进程内短退避 + 单协程探测 `fail-open`（按 `CLOSED` 放行并限频告警），绝不阻断健康上游。
+- **首包前跨渠道故障转移（`core/router/failover_executor.py`）**：
+  - 网关严格在**收到上游首个合法 SSE 数据事件（或完整非流式响应）之后**才向客户端发送 `200` 响应头；此前发生上游 `429`、`5xx`、`401/403/407`、连接/首包超时、网络错误或首事件前协议异常时，在 `ROUTER_MAX_RETRIES`（默认 `2`，即最多 `3` 次真实上游尝试）与总超时预算 `ROUTER_FAILOVER_TIMEOUT_SECONDS`（默认 `30.0s`）内自动切换下一候选渠道重试，每实际切换一次递增 `fallback_count`。
+  - 客户端语义错误（其他 `4xx`）、客户端主动断连与全局连接池耗尽（`PoolTimeout`）**不重试、不计入熔断**；首包发出后的中途断流**绝不重试**，沿用脱敏错误事件安全收尾并按已生成内容结算。
+  - 当所有候选渠道均处于 `OPEN` 或 `HALF_OPEN` 探测占用而未能发起任何上游请求时，返回 `503 upstream_circuit_open` 并附带整数秒 `Retry-After` 响应头。
+
 #### 首包前错误映射
 
 首包前（尚未向客户端发出 `200`）的失败一律映射为 HTTP 错误响应；错误体使用固定文案，**永不包含**上游原文中的密钥或内部地址。
@@ -228,12 +245,13 @@ curl -X POST http://127.0.0.1:8001/mock/reset
 | 租户可用余额不足以预冻结本次请求最大预估费用（`max_freeze`） | `402` | `insufficient_quota` |
 | 无可用渠道/模型映射 | `404` | `model_not_found` |
 | 存在可用渠道但逻辑模型尚未配置计费单价（严格 fail-closed） | `503` | `pricing_not_configured` |
+| 所有候选渠道均处于熔断 `OPEN` 或 `HALF_OPEN` 探测占用 | `503`（带整数秒 `Retry-After >= 1`） | `upstream_circuit_open` |
 | 计费层存储故障（Redis 或冷启动回源 MySQL 不可用，不受 `RATE_LIMIT_FAIL_OPEN` 影响，严格 fail-closed） | `503` | `service_unavailable` |
-| 上游返回 `429` | `429`（透传纯数字的 `Retry-After`） | `upstream_rate_limited` |
+| 上游返回 `429`（重试耗尽后） | `429`（透传纯数字的 `Retry-After`） | `upstream_rate_limited` |
 | 上游返回 `401` / `403` / `407`（拒绝的是网关配置的渠道密钥） | `502` | `upstream_error` |
-| 上游返回其他 `4xx` | 同状态码（错误体清洗） | `upstream_client_error` |
+| 上游返回其他 `4xx`（不重试、不计熔断） | 同状态码（错误体清洗） | `upstream_client_error` |
 | 上游 `5xx`、连接失败、协议错误（含非 SSE 的 `Content-Type`、空流、首事件为错误对象、首个事件前缓冲超限、非流式非 JSON/过大） | `502` | `upstream_error` |
-| 连接/首包超过渠道 `timeout_ms` | `504` | `upstream_timeout` |
+| 连接/首包超过渠道 `timeout_ms` 或故障转移总超时预算耗尽 | `504` | `upstream_timeout` |
 | 上游连接池耗尽（`UPSTREAM_POOL_TIMEOUT_SECONDS`） | `503` | `upstream_unavailable` |
 
 #### 首包后断流语义（SDK 可见的截断）
@@ -289,9 +307,9 @@ data: {"error":{"message":"The upstream stream was interrupted.","type":"upstrea
 
 以上变量均已写入 `.env.example` 与 `docker-compose.yml` 的 `gateway` 环境（有测试保证三处同步）。
 
-### 6. 异步账务消费与对账回收 Worker（M4）
+### 6. 异步账务消费、请求日志批写与对账回收 Worker（M4 ~ M5）
 
-独立后台进程 `python -m fluxgate.workers` 并发运行异步账务消费者（`BillingConsumer`）与对账回收器（`Reconciler`），与数据面预冻结/结算协同保障 `DEV_SPEC.md` 第 1.3 节核心资金不变式：
+独立后台进程 `python -m fluxgate.workers` 并发运行异步账务消费者（`BillingConsumer`）、请求日志攒批落库器（`LogBatchWriter`）与对账回收器（`Reconciler`），为账务流与日志流各自创建互不抢占的独立 `BlockingConnectionPool` 阻塞读连接池，与数据面协同保障 `DEV_SPEC.md` 第 1.3 节核心资金不变式并削峰写入调用审计日志：
 
 `MySQL.balance − Σ(Stream 中未落库的消费) = Redis.balance + Σ(在途 reservation 的冻结额)`
 
@@ -305,18 +323,23 @@ python -m fluxgate.workers
 docker compose --profile app up -d --wait workers
 ```
 
-进程捕获 `SIGINT` / `SIGTERM`（Windows 额外兼容 `SIGBREAK`）后触发优雅停机：等待当前在途单批账务事务与对账轮次完成后，再有序释放 Redis 与 MySQL 连接池。
+进程捕获 `SIGINT` / `SIGTERM`（Windows 额外兼容 `SIGBREAK`）后触发优雅停机：等待当前在途单批账务事务、日志残余缓冲刷盘与对账轮次完成后，再有序释放全部 Redis 与 MySQL 连接池。
 
-#### 核心机制（`DEV_SPEC.md` 6.10.3 ~ 6.10.4）
+#### 核心机制（`DEV_SPEC.md` 6.10.3 ~ 6.11.4）
 
 - **异步账务落库与防死锁幂等（`workers/billing_consumer.py` + `repositories/billing_sink.py`）**：
   - 消费者组固定为 `fluxgate_billing`（`XGROUP CREATE stream:billing_ledger fluxgate_billing 0 MKSTREAM` 幂等初始化）。启动时立即扫空超期 Pending 消息，运行期每隔 `BILLING_AUTOCLAIM_INTERVAL_SECONDS` 执行 `XAUTOCLAIM`（空闲阈值 `BILLING_CLAIM_IDLE_MS`）接管崩溃消费者遗留消息。
   - 严格对齐 M1 充值的 InnoDB 加锁顺序：只读快速路径核查 `quota_ledgers.uk_request_id` → `UPDATE tenants SET balance_micros = balance_micros - :amount WHERE id = :tid`（排他行锁）→ 同事务读取扣减后余额 → `INSERT quota_ledgers(change_type='CONSUME', ...)`；若并发竞态撞击 `uk_request_id`（MySQL `1062`），立即完整 `ROLLBACK` 撤销刚才的 `UPDATE` 并 `XACK`，杜绝死锁与重复扣款。
   - **死信隔离与精确裁剪**：字段畸形、租户不存在等毒丸消息立即转入 `stream:billing_dlq` 并 `XACK`；瞬时数据库故障结合 `XPENDING` 投递计数与本地重试计数，达到 `BILLING_MAX_DELIVERIES` 后路由至 `stream:billing_dlq`（携带原始字段与 `original_stream_id`、`deliveries`、`error_reason`、`failed_at_ms`，输出 `event=billing_dlq_routed`）。定期通过 `XINFO GROUPS` 与 `XPENDING` 计算安全裁剪边界执行精确 `XTRIM stream:billing_ledger MINID = <min_safe_id>`（严禁 `MAXLEN ~`），确保未消费与未 ACK 消息零丢失。
-- **僵尸预占回收与无锁乐观 CAS 对账（`workers/reconciler.py` + `quota_reclaim.lua` + `quota_repair_balance.lua`）**：
+- **请求审计日志异步攒批落库（`workers/log_batch_writer.py` + `repositories/request_logs.py`）**：
+  - 消费 `stream:request_logs`，消费者组固定为 `fluxgate_request_logs`（`XGROUP CREATE stream:request_logs fluxgate_request_logs 0 MKSTREAM`）。启动时及运行期每隔 `LOG_WRITER_AUTOCLAIM_INTERVAL_SECONDS` 执行完整游标循环的 `XAUTOCLAIM`（空闲阈值 `LOG_WRITER_CLAIM_IDLE_MS`，不在前段空页提前终止，确保 PEL 尾部孤儿消息 100% 接管）。
+  - **双阈值攒批与单条多值 `Bulk Insert`**：内存缓冲条数达到 `LOG_WRITER_BATCH_SIZE`（默认 `200`）**或**距首条入队达到 `LOG_WRITER_FLUSH_INTERVAL_MS`（默认 `1000ms`）时，动态构造单条多值 `INSERT INTO request_logs (...) VALUES (...), ...` 批量落库并在事务 `commit()` 后一次性 `XACK`（`XREADGROUP` 动态调整 `COUNT` 与剩余 `BLOCK` 毫秒数）。收到停机信号退出前强制将缓冲内残余日志刷盘并 `XACK`。
+  - **17 字段精确映射、毒丸隔离与尽力而为容错**：严格将 `quota_settle.lua` 的 17 个字段映射为 `request_logs` 表 15 个非自增列（剔除 `internal_request_id`/`outcome`、空串转 `NULL`、`is_stream == "1"` 严格布尔转换、`INT` 溢出钳制、`created_at_ms` UTC 微秒还原）；同批混入的单条畸形毒丸消息在解析阶段单独剔除、输出脱敏 `WARNING`（`event=log_message_malformed`）并立即 `XACK`，绝不连累同批其余合法日志；瞬时 MySQL 异常保留在 PEL 待重试，达到 `LOG_WRITER_MAX_DELIVERIES`（默认 `3`）仍失败时输出 `WARNING`（`event=log_batch_dropped`）并 `XACK` 释放队列。
+- **僵尸预占回收、无锁乐观 CAS 对账与跨进程指标桥接（`workers/reconciler.py` + `quota_reclaim.lua` + `quota_repair_balance.lua`）**：
   - 依托分布式互斥锁 `quota:lock:reconciler`（长批次自动续租 + 本地单调时钟截止线监控，锁丢失立即中止当轮剩余操作）保证全局单实例执行。
   - **阶段 1（僵尸预占回收，D5 全额退款）**：扫描 `quota:inflight_zset` 超期项，由 `quota_reclaim.lua` 二次校验未续租且 `reservation` 仍存在后，原子删除凭证、清理并发槽、全额退回 `max_freeze` 并按桶 `cap` 封顶回补 TPM，输出 `event=reconciler_reclaim`。
   - **阶段 2（1.3 不变式批量初筛与 CAS 修复）**：每轮一次性读取全局 `quota:balance:*`、`ZRANGE quota:inflight_zset 0 -1` 与 `stream:billing_ledger` 快照，结合 MySQL `REPEATABLE READ` 批量快照（含自动发现有正余额或充值历史的活跃租户，健康租户免去慢 `RECHARGE` 水位聚合查询）；**仅对检测到漂移或 `quota:balance:{tid}` 缺失的租户**采集单租户精确指纹并调用 `quota_repair_balance.lua` 在指纹未变前提下原子覆盖 `quota:balance:{tid}`、按单调不减推进 `quota:recharge_watermark:{tid}`（并发穿插时放弃覆盖并最多重试 3 次），输出 `event=reconciler_drift_repaired`。
+  - **跨进程对账指标桥接**：每轮 `run_once()` 结束释放锁前以 best-effort 更新 Redis Hash `metrics:reconciler`（`HINCRBY` 累加 `reclaimed_total`、`drift_detected_total`、`drift_repaired_total`；`HSET` 写入 `last_max_abs_drift_micros` 与 `last_run_timestamp_ms`），供网关进程 `/metrics` 实时采集暴露。
 
 #### 异步账务与对账配置（M4）
 
@@ -347,7 +370,27 @@ docker compose --profile app up -d --wait workers
 | `LOG_WRITER_AUTOCLAIM_INTERVAL_SECONDS` | `30` | 请求日志批写 Worker 运行期定期执行 `XAUTOCLAIM` 的间隔（秒） |
 | `LOG_WRITER_MAX_DELIVERIES` | `3` | 请求日志批次最大投递/重试次数（`1..100`），超过后告警丢弃并 `XACK` |
 
-以上变量均已同步写入 `.env.example` 与 `docker-compose.yml` 的 `gateway` / `workers` 环境（完整功能说明在 M5 后续章节展开）。
+以上变量均已同步写入 `.env.example` 与 `docker-compose.yml` 的 `gateway` / `workers` 环境。
+
+### 8. 管理端审计日志、用量统计报表与 Prometheus `/metrics` 可观测（M5）
+
+#### 管理端请求审计日志与按天/按模型统计报表（`api/admin/analytics.py`，`DEV_SPEC.md` 6.11.3）
+
+所有管理端分析接口均受 `AdminAPIRoute` 管理员 Bearer Token 鉴权保护：
+
+| 接口 | 说明 |
+| :--- | :--- |
+| `GET /admin/tenants/{tenant_id}/ledgers` · `GET /admin/ledgers` | 指定租户（不存在返 `404`）或全局资金变动流水游标分页查询（`WHERE id < cursor ORDER BY id DESC` 命中 `idx_tenant_id_id`） |
+| `GET /admin/tenants/{tenant_id}/request-logs` · `GET /admin/request-logs` | 指定租户（不存在返 `404`）或全局请求调用审计日志游标分页查询，支持 `tenant_id`、`model`（二进制大小写敏感）、`status_code`（`100..599`）、`start_time` / `end_time`（UTC ISO8601，起止倒置返 `422`）、`cursor` 与 `limit`（`1..100`） |
+| `GET /admin/tenants/{tenant_id}/analytics/usage` · `GET /admin/analytics/usage` | 按 `(UTC 自然日, model)` 聚合统计报表，支持 `tenant_id`、`model`、`start_date` / `end_date`（`YYYY-MM-DD` UTC，含；倒置返 `422`）。内部将日期区间转写为半开区间 `[start_dt, end_next_day_dt)` 精准命中 `idx_tenant_created` 范围扫描（不在 `WHERE` 对列套 `DATE()`），返回分桶 `items`（总请求、成功/错误/故障转移请求数、输入/输出 Token、总消费微元、平均延迟、可空平均 TTFT）与全局汇总 `summary` |
+
+#### 运维探针与 Prometheus `/metrics` 指标（`api/ops.py`，`DEV_SPEC.md` 6.11.4）
+
+- `GET /healthz`：进程存活探针。
+- `GET /readyz`：依赖就绪探针（并发探测 MySQL `SELECT 1` 与 Redis `PING`）。
+- `GET /metrics`：标准 Prometheus 文本指标端点，严格遵守**低基数标签原则**（绝不将 `request_id`、`api_key_id`、`tenant_id` 或未匹配原始路径写入 Label）：
+  - **进程内实时指标**：`fluxgate_http_requests_total{method,route,status}`、`fluxgate_http_request_duration_seconds{method,route}`、`fluxgate_proxy_requests_total{model,channel_id,outcome,status}`、`fluxgate_proxy_ttft_seconds{model,channel_id}`、`fluxgate_router_failover_total{model,from_channel_id,reason}`、`fluxgate_circuit_breaker_transitions_total{channel_id,to_state}`、`fluxgate_ratelimit_rejected_total{dimension}`、`fluxgate_quota_rejected_total{reason}`。
+  - **Redis 实时抓取与跨进程对账指标**（`1s` 超时尽力采集，Redis 故障时置 `fluxgate_redis_scrape_up=0` 仍正常返回 `200`）：Stream 积压与 Pending 条数（`fluxgate_stream_backlog_entries`、`fluxgate_stream_pending_entries`）、熔断器当前状态（`fluxgate_circuit_breaker_state`）以及由 `metrics:reconciler` 桥接的对账累计回收/漂移发现/漂移修复与最大偏差指标（`fluxgate_reconciler_*`）。
 
 ---
 

@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 from redis.asyncio import Redis
-from redis.exceptions import ResponseError, WatchError
+from redis.exceptions import RedisError, ResponseError, WatchError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from fluxgate.config import Settings, get_settings
@@ -41,6 +41,7 @@ from fluxgate.workers.billing_consumer import (
 logger = logging.getLogger(__name__)
 
 RECONCILER_LOCK_KEY: Final[str] = "quota:lock:reconciler"
+RECONCILER_METRICS_KEY: Final[str] = "metrics:reconciler"
 INFLIGHT_ZSET_KEY: Final[str] = "quota:inflight_zset"
 RESERVATION_KEY_PREFIX: Final[str] = "quota:reservation:"
 BALANCE_KEY_PREFIX: Final[str] = "quota:balance:"
@@ -81,6 +82,18 @@ class ReconcileRunStats:
     tenants_checked: int = 0
     tenants_repaired: int = 0
     cas_aborts: int = 0
+    drift_detected_count: int = 0
+    max_abs_drift_micros: int = 0
+
+    @property
+    def reclaimed_count(self) -> int:
+        """本轮回收僵尸预占数（对应 ``metrics:reconciler.reclaimed_total`` 增量）。"""
+        return self.reservations_reclaimed
+
+    @property
+    def drift_repaired_count(self) -> int:
+        """本轮修复漂移租户数（对应 ``metrics:reconciler.drift_repaired_total`` 增量）。"""
+        return self.tenants_repaired
 
 
 def _to_text(value: object) -> str:
@@ -129,6 +142,50 @@ class Reconciler:
         self._timer = timer
         self._on_before_cas_hook = on_before_cas_hook
         self._on_inside_lock_hook = on_inside_lock_hook
+        self._last_tenant_drift: tuple[bool, int] | None = None
+
+    async def _publish_metrics(self, stats: ReconcileRunStats) -> None:
+        """Best-effort 将对账与回收指标桥接写入 Redis Hash ``metrics:reconciler``（6.11.4）。"""
+        if not hasattr(self._redis, "hincrby") or not hasattr(self._redis, "hset"):
+            return
+        redis_any: Any = self._redis
+        try:
+            if callable(getattr(self._redis, "time", None)):
+                try:
+                    now_ms = await self._redis_time_ms()
+                except (RedisError, OSError, TimeoutError):
+                    now_ms = int(time.time() * 1000)
+            else:
+                now_ms = int(time.time() * 1000)
+
+            await redis_any.hincrby(
+                RECONCILER_METRICS_KEY,
+                "reclaimed_total",
+                stats.reclaimed_count,
+            )
+            await redis_any.hincrby(
+                RECONCILER_METRICS_KEY,
+                "drift_detected_total",
+                stats.drift_detected_count,
+            )
+            await redis_any.hincrby(
+                RECONCILER_METRICS_KEY,
+                "drift_repaired_total",
+                stats.drift_repaired_count,
+            )
+            await redis_any.hset(
+                RECONCILER_METRICS_KEY,
+                mapping={
+                    "last_max_abs_drift_micros": str(stats.max_abs_drift_micros),
+                    "last_run_timestamp_ms": str(now_ms),
+                },
+            )
+        except (RedisError, OSError, TimeoutError):
+            logger.warning(
+                "Failed to bridge reconciler metrics to Redis hash; ignoring best-effort error",
+                extra={"event": "reconciler_metrics_bridge_failed"},
+                exc_info=True,
+            )
 
     async def _redis_time_ms(self) -> int:
         sec, usec = await self._redis.time()
@@ -487,8 +544,12 @@ class Reconciler:
         返回 ``(repaired, cas_aborts)``。
         """
         cas_aborts = 0
+        detected_drift = False
+        tenant_max_abs_drift = 0
+        self._last_tenant_drift = (False, 0)
         for attempt in range(1, max_attempts + 1):
             if abort_check is not None and abort_check():
+                self._last_tenant_drift = (detected_drift, tenant_max_abs_drift)
                 return False, cas_aborts
 
             fingerprint = await self.collect_tenant_fingerprint(tenant_id)
@@ -499,6 +560,7 @@ class Reconciler:
                 snapshot = await sink.fetch_tenant_reconcile_snapshot(tenant_id, stream_req_ids)
 
             if snapshot is None:
+                self._last_tenant_drift = (detected_drift, tenant_max_abs_drift)
                 return False, cas_aborts
 
             unpersisted_stream_sum = sum(
@@ -512,7 +574,20 @@ class Reconciler:
             )
 
             if fingerprint.has_balance_key and fingerprint.current_balance == expected_balance:
+                self._last_tenant_drift = (detected_drift, tenant_max_abs_drift)
                 return False, cas_aborts
+
+            cur_bal_for_diff = (
+                fingerprint.current_balance
+                if (fingerprint.has_balance_key and fingerprint.current_balance is not None)
+                else 0
+            )
+            detected_drift = True
+            tenant_max_abs_drift = max(
+                tenant_max_abs_drift,
+                abs(cur_bal_for_diff - expected_balance),
+            )
+            self._last_tenant_drift = (True, tenant_max_abs_drift)
 
             if self._on_before_cas_hook is not None:
                 await self._on_before_cas_hook(attempt, fingerprint)
@@ -601,6 +676,8 @@ class Reconciler:
             stats.refunded_micros_total = refunded
 
             if _should_abort():
+                if not lock_lost.is_set():
+                    await self._publish_metrics(stats)
                 return stats
 
             # 阶段 2 批量初筛：读取全局余额、在途预占（ZRANGE）与账务流快照，免除逐租户全库 SCAN
@@ -609,6 +686,8 @@ class Reconciler:
             stream_by_tid = await self._scan_stream_consumes_by_tenant()
 
             if _should_abort():
+                if not lock_lost.is_set():
+                    await self._publish_metrics(stats)
                 return stats
 
             redis_discovered_tids = set(redis_balances) | set(inflight_by_tid) | set(stream_by_tid)
@@ -634,20 +713,28 @@ class Reconciler:
                 if snap is None:
                     continue
 
-                if tid in redis_balances and redis_balances[tid] is not None:
-                    prelim_unpersisted = sum(
-                        amt
-                        for req_id, amt in stream_by_tid.get(tid, {}).items()
-                        if req_id not in snap.persisted_request_ids
-                    )
-                    prelim_inflight = inflight_by_tid.get(tid, 0)
-                    prelim_expected = max(
-                        0,
-                        snap.mysql_balance_micros - prelim_unpersisted - prelim_inflight,
-                    )
-                    if redis_balances[tid] == prelim_expected:
-                        continue
+                prelim_unpersisted = sum(
+                    amt
+                    for req_id, amt in stream_by_tid.get(tid, {}).items()
+                    if req_id not in snap.persisted_request_ids
+                )
+                prelim_inflight = inflight_by_tid.get(tid, 0)
+                prelim_expected = max(
+                    0,
+                    snap.mysql_balance_micros - prelim_unpersisted - prelim_inflight,
+                )
+                prelim_cur_bal = redis_balances.get(tid)
+                if (
+                    tid in redis_balances
+                    and prelim_cur_bal is not None
+                    and prelim_cur_bal == prelim_expected
+                ):
+                    continue
 
+                prelim_abs_drift = abs(
+                    (prelim_cur_bal if prelim_cur_bal is not None else 0) - prelim_expected
+                )
+                self._last_tenant_drift = None
                 repaired, aborts = await self.reconcile_tenant(
                     tid,
                     abort_check=_should_abort,
@@ -656,6 +743,20 @@ class Reconciler:
                 if repaired:
                     stats.tenants_repaired += 1
 
+                if self._last_tenant_drift is not None:
+                    was_detected, exact_abs_drift = self._last_tenant_drift
+                else:
+                    was_detected, exact_abs_drift = True, prelim_abs_drift
+
+                if was_detected:
+                    stats.drift_detected_count += 1
+                    stats.max_abs_drift_micros = max(
+                        stats.max_abs_drift_micros,
+                        exact_abs_drift,
+                    )
+
+            if not lock_lost.is_set():
+                await self._publish_metrics(stats)
             return stats
         finally:
             renew_task.cancel()
@@ -691,6 +792,7 @@ __all__ = [
     "QUOTA_RECLAIM_SCRIPT",
     "QUOTA_REPAIR_BALANCE_SCRIPT",
     "RECONCILER_LOCK_KEY",
+    "RECONCILER_METRICS_KEY",
     "RESERVATION_KEY_PREFIX",
     "WATERMARK_KEY_PREFIX",
     "ReconcileRunStats",
