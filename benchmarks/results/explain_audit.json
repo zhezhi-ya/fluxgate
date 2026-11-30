@@ -1,0 +1,544 @@
+{
+  "generated_at_utc": "2026-11-30T12:10:49.551096+00:00",
+  "mysql_version": "8.0.46",
+  "before_revision": "0002_binary_identifier_collation",
+  "after_revision": "0003_m6_query_indexes",
+  "dataset": {
+    "rows_param": 60000,
+    "quota_ledgers_total": 60001,
+    "quota_ledgers_tenant1_recharge": 1,
+    "quota_ledgers_tenant1_consume": 60000,
+    "request_logs_total": 60050,
+    "request_logs_tenant1": 60000,
+    "request_logs_tenant2": 50,
+    "window_days_total": 30,
+    "agg_window_days": 2,
+    "seed_elapsed_seconds": 22.674
+  },
+  "warmup_runs": 3,
+  "analyze_runs": 3,
+  "queries": [
+    {
+      "id": "Q1",
+      "name": "q1_recharge_watermark",
+      "title": "充值水位聚合点查",
+      "target_index": "idx_tenant_type_id",
+      "sql": "SELECT COALESCE(MAX(id), 0) FROM quota_ledgers WHERE tenant_id = 1 AND change_type = 'RECHARGE'",
+      "before": {
+        "key": "idx_tenant_id_id",
+        "possible_keys": "idx_tenant_id_id",
+        "type": "ref",
+        "rows": 29830,
+        "filtered": 10.0,
+        "extra": "Using where",
+        "actual_first_ms": 28.1,
+        "actual_ms": 28.1,
+        "actual_rows": 1,
+        "actual_loops": 1,
+        "max_rows_examined": 60001,
+        "explain_json": {
+          "query_block": {
+            "select_id": 1,
+            "cost_info": {
+              "query_cost": "3295.75"
+            },
+            "table": {
+              "table_name": "quota_ledgers",
+              "access_type": "ref",
+              "possible_keys": [
+                "idx_tenant_id_id"
+              ],
+              "key": "idx_tenant_id_id",
+              "used_key_parts": [
+                "tenant_id"
+              ],
+              "key_length": "8",
+              "ref": [
+                "const"
+              ],
+              "rows_examined_per_scan": 29830,
+              "rows_produced_per_join": 2983,
+              "filtered": "10.00",
+              "cost_info": {
+                "read_cost": "312.75",
+                "eval_cost": "298.30",
+                "prefix_cost": "3295.75",
+                "data_read_per_join": "2M"
+              },
+              "used_columns": [
+                "id",
+                "tenant_id",
+                "change_type"
+              ],
+              "attached_condition": "(`fluxgate`.`quota_ledgers`.`change_type` = 'RECHARGE')"
+            }
+          }
+        },
+        "explain_analyze": "-> Aggregate: max(quota_ledgers.id)  (cost=909 rows=1) (actual time=28.1..28.1 rows=1 loops=1)\n    -> Filter: (quota_ledgers.change_type = 'RECHARGE')  (cost=611 rows=2983) (actual time=28.1..28.1 rows=1 loops=1)\n        -> Index lookup on quota_ledgers using idx_tenant_id_id (tenant_id=1)  (cost=611 rows=29830) (actual time=0.0666..26 rows=60001 loops=1)"
+      },
+      "after": {
+        "key": "idx_tenant_type_id",
+        "possible_keys": "idx_tenant_id_id,idx_tenant_type_id",
+        "type": "ref",
+        "rows": 1,
+        "filtered": 100.0,
+        "extra": "Using index",
+        "actual_first_ms": 0.0068,
+        "actual_ms": 0.0068,
+        "actual_rows": 1,
+        "actual_loops": 1,
+        "max_rows_examined": 1,
+        "explain_json": {
+          "query_block": {
+            "select_id": 1,
+            "cost_info": {
+              "query_cost": "1.10"
+            },
+            "table": {
+              "table_name": "quota_ledgers",
+              "access_type": "ref",
+              "possible_keys": [
+                "idx_tenant_id_id",
+                "idx_tenant_type_id"
+              ],
+              "key": "idx_tenant_type_id",
+              "used_key_parts": [
+                "tenant_id",
+                "change_type"
+              ],
+              "key_length": "138",
+              "ref": [
+                "const",
+                "const"
+              ],
+              "rows_examined_per_scan": 1,
+              "rows_produced_per_join": 1,
+              "filtered": "100.00",
+              "using_index": true,
+              "cost_info": {
+                "read_cost": "1.00",
+                "eval_cost": "0.10",
+                "prefix_cost": "1.10",
+                "data_read_per_join": "936"
+              },
+              "used_columns": [
+                "id",
+                "tenant_id",
+                "change_type"
+              ]
+            }
+          }
+        },
+        "explain_analyze": "-> Aggregate: max(quota_ledgers.id)  (cost=1.2 rows=1) (actual time=0.00677..0.00683 rows=1 loops=1)\n    -> Covering index lookup on quota_ledgers using idx_tenant_type_id (tenant_id=1, change_type='RECHARGE')  (cost=1.1 rows=1) (actual time=0.00465..0.00556 rows=1 loops=1)"
+      },
+      "speedup_x": 4114.2,
+      "summary": {
+        "before": "type=ref, key=idx_tenant_id_id, rows=29830",
+        "after": "type=ref, key=idx_tenant_type_id, rows=1"
+      }
+    },
+    {
+      "id": "Q2",
+      "name": "q2_ledger_type_cursor",
+      "title": "租户按类型账单游标分页",
+      "target_index": "idx_tenant_type_id",
+      "sql": "SELECT id, request_id, tenant_id, change_type, amount_micros, balance_after_micros, created_at FROM quota_ledgers WHERE tenant_id = 1 AND change_type = 'RECHARGE' AND id < :max_id ORDER BY id DESC LIMIT 21",
+      "before": {
+        "key": "PRIMARY",
+        "possible_keys": "PRIMARY,idx_tenant_id_id",
+        "type": "range",
+        "rows": 29830,
+        "filtered": 10.0,
+        "extra": "Using where; Backward index scan",
+        "actual_first_ms": 14.1,
+        "actual_ms": 14.1,
+        "actual_rows": 1,
+        "actual_loops": 1,
+        "max_rows_examined": 60001,
+        "explain_json": {
+          "query_block": {
+            "select_id": 1,
+            "cost_info": {
+              "query_cost": "5980.97"
+            },
+            "ordering_operation": {
+              "using_filesort": false,
+              "table": {
+                "table_name": "quota_ledgers",
+                "access_type": "range",
+                "possible_keys": [
+                  "PRIMARY",
+                  "idx_tenant_id_id"
+                ],
+                "key": "PRIMARY",
+                "used_key_parts": [
+                  "id"
+                ],
+                "key_length": "8",
+                "rows_examined_per_scan": 29830,
+                "rows_produced_per_join": 2983,
+                "filtered": "10.00",
+                "backward_index_scan": true,
+                "cost_info": {
+                  "read_cost": "5682.67",
+                  "eval_cost": "298.30",
+                  "prefix_cost": "5980.97",
+                  "data_read_per_join": "2M"
+                },
+                "used_columns": [
+                  "id",
+                  "request_id",
+                  "tenant_id",
+                  "change_type",
+                  "amount_micros",
+                  "balance_after_micros",
+                  "created_at"
+                ],
+                "attached_condition": "((`fluxgate`.`quota_ledgers`.`tenant_id` = 1) and (`fluxgate`.`quota_ledgers`.`change_type` = 'RECHARGE') and (`fluxgate`.`quota_ledgers`.`id` < 60002))"
+              }
+            }
+          }
+        },
+        "explain_analyze": "-> Limit: 21 row(s)  (cost=5981 rows=21) (actual time=14.1..14.1 rows=1 loops=1)\n    -> Filter: ((quota_ledgers.tenant_id = 1) and (quota_ledgers.change_type = 'RECHARGE') and (quota_ledgers.id < 60002))  (cost=5981 rows=2983) (actual time=14.1..14.1 rows=1 loops=1)\n        -> Index range scan on quota_ledgers using PRIMARY over (id < 60002) (reverse)  (cost=5981 rows=29830) (actual time=0.0298..11.5 rows=60001 loops=1)"
+      },
+      "after": {
+        "key": "idx_tenant_type_id",
+        "possible_keys": "PRIMARY,idx_tenant_id_id,idx_tenant_type_id",
+        "type": "range",
+        "rows": 1,
+        "filtered": 100.0,
+        "extra": "Using index condition",
+        "actual_first_ms": 0.0089,
+        "actual_ms": 0.0102,
+        "actual_rows": 1,
+        "actual_loops": 1,
+        "max_rows_examined": 1,
+        "explain_json": {
+          "query_block": {
+            "select_id": 1,
+            "cost_info": {
+              "query_cost": "0.71"
+            },
+            "ordering_operation": {
+              "using_filesort": false,
+              "table": {
+                "table_name": "quota_ledgers",
+                "access_type": "range",
+                "possible_keys": [
+                  "PRIMARY",
+                  "idx_tenant_id_id",
+                  "idx_tenant_type_id"
+                ],
+                "key": "idx_tenant_type_id",
+                "used_key_parts": [
+                  "tenant_id",
+                  "change_type",
+                  "id"
+                ],
+                "key_length": "146",
+                "rows_examined_per_scan": 1,
+                "rows_produced_per_join": 1,
+                "filtered": "100.00",
+                "index_condition": "((`fluxgate`.`quota_ledgers`.`tenant_id` = 1) and (`fluxgate`.`quota_ledgers`.`change_type` = 'RECHARGE') and (`fluxgate`.`quota_ledgers`.`id` < 60002))",
+                "cost_info": {
+                  "read_cost": "0.61",
+                  "eval_cost": "0.10",
+                  "prefix_cost": "0.71",
+                  "data_read_per_join": "936"
+                },
+                "used_columns": [
+                  "id",
+                  "request_id",
+                  "tenant_id",
+                  "change_type",
+                  "amount_micros",
+                  "balance_after_micros",
+                  "created_at"
+                ]
+              }
+            }
+          }
+        },
+        "explain_analyze": "-> Limit: 21 row(s)  (cost=0.71 rows=1) (actual time=0.00886..0.0102 rows=1 loops=1)\n    -> Index range scan on quota_ledgers using idx_tenant_type_id over (tenant_id = 1 AND change_type = 'RECHARGE' AND 60002 < id), with index condition: ((quota_ledgers.tenant_id = 1) and (quota_ledgers.change_type = 'RECHARGE') and (quota_ledgers.id < 60002))  (cost=0.71 rows=1) (actual time=0.00849..0.00978 rows=1 loops=1)"
+      },
+      "speedup_x": 1382.35,
+      "summary": {
+        "before": "type=range, key=PRIMARY, rows=29830",
+        "after": "type=range, key=idx_tenant_type_id, rows=1"
+      }
+    },
+    {
+      "id": "Q3",
+      "name": "q3_reqlog_tenant_cursor",
+      "title": "低频租户请求日志游标分页",
+      "target_index": "idx_reqlog_tenant_id_id",
+      "sql": "SELECT * FROM request_logs WHERE tenant_id = 2 AND id < :max_log_id ORDER BY id DESC LIMIT 21",
+      "before": {
+        "key": "idx_tenant_created",
+        "possible_keys": "PRIMARY,idx_tenant_created",
+        "type": "ref",
+        "rows": 50,
+        "filtered": 50.0,
+        "extra": "Using index condition; Using filesort",
+        "actual_first_ms": 0.0588,
+        "actual_ms": 0.0608,
+        "actual_rows": 21,
+        "actual_loops": 1,
+        "max_rows_examined": 30,
+        "explain_json": {
+          "query_block": {
+            "select_id": 1,
+            "cost_info": {
+              "query_cost": "17.50"
+            },
+            "ordering_operation": {
+              "using_filesort": true,
+              "table": {
+                "table_name": "request_logs",
+                "access_type": "ref",
+                "possible_keys": [
+                  "PRIMARY",
+                  "idx_tenant_created"
+                ],
+                "key": "idx_tenant_created",
+                "used_key_parts": [
+                  "tenant_id"
+                ],
+                "key_length": "8",
+                "ref": [
+                  "const"
+                ],
+                "rows_examined_per_scan": 50,
+                "rows_produced_per_join": 25,
+                "filtered": "50.00",
+                "index_condition": "(`fluxgate`.`request_logs`.`id` < 37231)",
+                "cost_info": {
+                  "read_cost": "12.50",
+                  "eval_cost": "2.50",
+                  "prefix_cost": "17.50",
+                  "data_read_per_join": "36K"
+                },
+                "used_columns": [
+                  "id",
+                  "request_id",
+                  "tenant_id",
+                  "api_key_id",
+                  "model",
+                  "channel_id",
+                  "prompt_tokens",
+                  "completion_tokens",
+                  "usage_source",
+                  "cost_micros",
+                  "ttft_ms",
+                  "latency_ms",
+                  "is_stream",
+                  "fallback_count",
+                  "status_code",
+                  "created_at"
+                ]
+              }
+            }
+          }
+        },
+        "explain_analyze": "-> Limit: 21 row(s)  (cost=15 rows=21) (actual time=0.0588..0.0608 rows=21 loops=1)\n    -> Sort: request_logs.id DESC, limit input to 21 row(s) per chunk  (cost=15 rows=50) (actual time=0.0585..0.0597 rows=21 loops=1)\n        -> Index lookup on request_logs using idx_tenant_created (tenant_id=2), with index condition: (request_logs.id < 37231)  (cost=15 rows=50) (actual time=0.017..0.0507 rows=30 loops=1)"
+      },
+      "after": {
+        "key": "idx_reqlog_tenant_id_id",
+        "possible_keys": "PRIMARY,idx_tenant_created,idx_reqlog_tenant_id_id",
+        "type": "range",
+        "rows": 30,
+        "filtered": 100.0,
+        "extra": "Using index condition",
+        "actual_first_ms": 0.0143,
+        "actual_ms": 0.0335,
+        "actual_rows": 21,
+        "actual_loops": 1,
+        "max_rows_examined": 21,
+        "explain_json": {
+          "query_block": {
+            "select_id": 1,
+            "cost_info": {
+              "query_cost": "13.76"
+            },
+            "ordering_operation": {
+              "using_filesort": false,
+              "table": {
+                "table_name": "request_logs",
+                "access_type": "range",
+                "possible_keys": [
+                  "PRIMARY",
+                  "idx_tenant_created",
+                  "idx_reqlog_tenant_id_id"
+                ],
+                "key": "idx_reqlog_tenant_id_id",
+                "used_key_parts": [
+                  "tenant_id",
+                  "id"
+                ],
+                "key_length": "16",
+                "rows_examined_per_scan": 30,
+                "rows_produced_per_join": 30,
+                "filtered": "100.00",
+                "index_condition": "((`fluxgate`.`request_logs`.`tenant_id` = 2) and (`fluxgate`.`request_logs`.`id` < 37231))",
+                "cost_info": {
+                  "read_cost": "10.76",
+                  "eval_cost": "3.00",
+                  "prefix_cost": "13.76",
+                  "data_read_per_join": "43K"
+                },
+                "used_columns": [
+                  "id",
+                  "request_id",
+                  "tenant_id",
+                  "api_key_id",
+                  "model",
+                  "channel_id",
+                  "prompt_tokens",
+                  "completion_tokens",
+                  "usage_source",
+                  "cost_micros",
+                  "ttft_ms",
+                  "latency_ms",
+                  "is_stream",
+                  "fallback_count",
+                  "status_code",
+                  "created_at"
+                ]
+              }
+            }
+          }
+        },
+        "explain_analyze": "-> Limit: 21 row(s)  (cost=13.8 rows=21) (actual time=0.0143..0.0335 rows=21 loops=1)\n    -> Index range scan on request_logs using idx_reqlog_tenant_id_id over (tenant_id = 2 AND 37231 < id), with index condition: ((request_logs.tenant_id = 2) and (request_logs.id < 37231))  (cost=13.8 rows=30) (actual time=0.014..0.0324 rows=21 loops=1)"
+      },
+      "speedup_x": 1.81,
+      "summary": {
+        "before": "type=ref, key=idx_tenant_created, rows=50",
+        "after": "type=range, key=idx_reqlog_tenant_id_id, rows=30"
+      }
+    },
+    {
+      "id": "Q4",
+      "name": "q4_global_usage_agg",
+      "title": "全局跨租户按天按模型聚合报表",
+      "target_index": "idx_reqlog_created_model",
+      "sql": "SELECT CAST(created_at AS DATE) AS day, model, COUNT(id), COALESCE(SUM(cost_micros), 0) FROM request_logs WHERE created_at >= :start_dt AND created_at < :end_dt GROUP BY CAST(created_at AS DATE), model ORDER BY day DESC, model ASC",
+      "before": {
+        "key": null,
+        "possible_keys": null,
+        "type": "ALL",
+        "rows": 59606,
+        "filtered": 11.11,
+        "extra": "Using where; Using temporary; Using filesort",
+        "actual_first_ms": 12.3,
+        "actual_ms": 12.3,
+        "actual_rows": 4,
+        "actual_loops": 1,
+        "max_rows_examined": 60050,
+        "explain_json": {
+          "query_block": {
+            "select_id": 1,
+            "cost_info": {
+              "query_cost": "12734.41"
+            },
+            "ordering_operation": {
+              "using_filesort": false,
+              "grouping_operation": {
+                "using_temporary_table": true,
+                "using_filesort": true,
+                "cost_info": {
+                  "sort_cost": "6621.56"
+                },
+                "table": {
+                  "table_name": "request_logs",
+                  "access_type": "ALL",
+                  "rows_examined_per_scan": 59606,
+                  "rows_produced_per_join": 6621,
+                  "filtered": "11.11",
+                  "cost_info": {
+                    "read_cost": "5450.69",
+                    "eval_cost": "662.16",
+                    "prefix_cost": "6112.85",
+                    "data_read_per_join": "9M"
+                  },
+                  "used_columns": [
+                    "id",
+                    "model",
+                    "cost_micros",
+                    "created_at"
+                  ],
+                  "attached_condition": "((`fluxgate`.`request_logs`.`created_at` >= TIMESTAMP'2026-11-28 00:00:00') and (`fluxgate`.`request_logs`.`created_at` < TIMESTAMP'2026-11-30 00:00:00'))"
+                }
+              }
+            }
+          }
+        },
+        "explain_analyze": "-> Sort: `day` DESC, request_logs.model  (actual time=12.3..12.3 rows=4 loops=1)\n    -> Table scan on <temporary>  (actual time=12.3..12.3 rows=4 loops=1)\n        -> Aggregate using temporary table  (actual time=12.3..12.3 rows=4 loops=1)\n            -> Filter: ((request_logs.created_at >= TIMESTAMP'2026-11-28 00:00:00') and (request_logs.created_at < TIMESTAMP'2026-11-30 00:00:00'))  (cost=6113 rows=6622) (actual time=10.2..11 rows=4004 loops=1)\n                -> Table scan on request_logs  (cost=6113 rows=59606) (actual time=0.0225..8.76 rows=60050 loops=1)"
+      },
+      "after": {
+        "key": "idx_reqlog_created_model",
+        "possible_keys": "idx_reqlog_created_model",
+        "type": "range",
+        "rows": 4004,
+        "filtered": 100.0,
+        "extra": "Using index condition; Using temporary; Using filesort",
+        "actual_first_ms": 3.71,
+        "actual_ms": 3.71,
+        "actual_rows": 4,
+        "actual_loops": 1,
+        "max_rows_examined": 4004,
+        "explain_json": {
+          "query_block": {
+            "select_id": 1,
+            "cost_info": {
+              "query_cost": "5806.06"
+            },
+            "ordering_operation": {
+              "using_filesort": false,
+              "grouping_operation": {
+                "using_temporary_table": true,
+                "using_filesort": true,
+                "cost_info": {
+                  "sort_cost": "4004.00"
+                },
+                "table": {
+                  "table_name": "request_logs",
+                  "access_type": "range",
+                  "possible_keys": [
+                    "idx_reqlog_created_model"
+                  ],
+                  "key": "idx_reqlog_created_model",
+                  "used_key_parts": [
+                    "created_at"
+                  ],
+                  "key_length": "8",
+                  "rows_examined_per_scan": 4004,
+                  "rows_produced_per_join": 4004,
+                  "filtered": "100.00",
+                  "index_condition": "((`fluxgate`.`request_logs`.`created_at` >= TIMESTAMP'2026-11-28 00:00:00') and (`fluxgate`.`request_logs`.`created_at` < TIMESTAMP'2026-11-30 00:00:00'))",
+                  "cost_info": {
+                    "read_cost": "1401.66",
+                    "eval_cost": "400.40",
+                    "prefix_cost": "1802.06",
+                    "data_read_per_join": "5M"
+                  },
+                  "used_columns": [
+                    "id",
+                    "model",
+                    "cost_micros",
+                    "created_at"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "explain_analyze": "-> Sort: `day` DESC, request_logs.model  (actual time=3.71..3.71 rows=4 loops=1)\n    -> Table scan on <temporary>  (actual time=3.7..3.7 rows=4 loops=1)\n        -> Aggregate using temporary table  (actual time=3.7..3.7 rows=4 loops=1)\n            -> Index range scan on request_logs using idx_reqlog_created_model over ('2026-11-28 00:00:00.000000' <= created_at < '2026-11-30 00:00:00.000000'), with index condition: ((request_logs.created_at >= TIMESTAMP'2026-11-28 00:00:00') and (request_logs.created_at < TIMESTAMP'2026-11-30 00:00:00'))  (cost=1802 rows=4004) (actual time=0.0714..2.39 rows=4004 loops=1)"
+      },
+      "speedup_x": 3.32,
+      "summary": {
+        "before": "type=ALL, key=NULL, rows=59606",
+        "after": "type=range, key=idx_reqlog_created_model, rows=4004"
+      }
+    }
+  ]
+}

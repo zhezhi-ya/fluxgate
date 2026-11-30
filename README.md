@@ -2,7 +2,20 @@
 
 **FluxGate** 是基于 Python 3.12（`FastAPI` + `MySQL 8.0` + `Redis 7`）构建的**高并发大模型统一 API 网关与流式计费调度系统**。
 
-核心设计涵盖兼容 OpenAI Chat Completions 的同步/SSE 流式代理、多级缓存鉴权、多维原子限流（RPM / TPM / 并发租约）、基于 Redis + Lua 的零超扣预冻结与多退少补结算、Redis Stream 异步落库与对账兜底，以及分布式熔断与首包前故障转移。完整架构、数据模型与里程碑规划请参阅 [DEV_SPEC.md](./DEV_SPEC.md)。
+> **核心文档导航**：
+> [开发规格说明书 (DEV_SPEC.md)](./DEV_SPEC.md) · [系统架构设计 (docs/ARCHITECTURE.md)](./docs/ARCHITECTURE.md) · [压测与 SQL 调优实测报告 (docs/BENCHMARK_REPORT.md)](./docs/BENCHMARK_REPORT.md)
+
+## 核心特性矩阵
+
+| 核心领域 | 关键工程实现 | 对应权威文档 |
+| :--- | :--- | :--- |
+| **OpenAI 兼容流式代理** | `POST /v1/chat/completions`（同步 JSON + 零重序列化 SSE 流式透传）、`GET /v1/models`；收到上游首个合法 chunk 后才刷出 `200` 响应头，支持客户端断连 `<=1s` 止损与 DNS 二次校验出站 SSRF 防护 | [ARCHITECTURE.md §2](./docs/ARCHITECTURE.md) |
+| **多级缓存鉴权与秒级吊销** | API Key 仅存 `SHA-256` 哈希，渠道密钥 `Fernet` 加密；进程内 `TTLCache`（L1 5s）+ Redis（L2 随机抖动防雪崩 + `__NULL__` 防穿透 + Singleflight/互斥锁防击穿）+ `Redis TIME` 墓碑防脏回填，最坏 `5s` 全实例吊销生效 | [ARCHITECTURE.md §3.1](./docs/ARCHITECTURE.md) |
+| **多维原子限流与自愈租约** | 单次 `rate_limit.lua` `EVALSHA` 全有或全无原子校验 Key 级 **RPM**（ZSET 滑动窗口）、Key 级 **TPM**（令牌桶预扣 + 结算差额回补）与租户级**并发活跃流租约**（30s 伴随续租 + 120s 崩溃自愈） | [ARCHITECTURE.md §3.2](./docs/ARCHITECTURE.md) |
+| **零超扣流式计费闭环** | 纯整数微元 `ceil` 计费；`quota_prefreeze.lua` 最大费用预冻结 + 冷启动带锁懒加载 + 充值水位防双倍加款；`asyncio.shield` 保护 `quota_settle.lua`（`DEL reservation == 1` 唯一幂等门控）多退少补 | [ARCHITECTURE.md §3.3](./docs/ARCHITECTURE.md) |
+| **加权路由与分布式三态熔断** | 按 `priority` 分组与组内无放回加权随机选路；`cb_acquire.lua` / `cb_record.lua` 维护跨实例 `CLOSED / OPEN / HALF_OPEN` 单探测锁与单调 `epoch` 隔离；首包前共享同一 `Reservation` 无感跨渠道故障转移 | [ARCHITECTURE.md §3.4](./docs/ARCHITECTURE.md) |
+| **双轨异步落库与对账兜底** | 账务可靠流 `stream:billing_ledger`（排他锁同序扣款 + `uk_request_id` 幂等 + `XAUTOCLAIM` + 精确 `XTRIM MINID`）与日志流 `stream:request_logs`（200 条/1s 多值 `Bulk Insert`）物理隔离；单实例 `Reconciler` 回收僵尸预占并执行四元组指纹乐观 CAS 对账 | [ARCHITECTURE.md §3.5](./docs/ARCHITECTURE.md) |
+| **慢 SQL 索引与全链路实测** | MySQL 8.0 原生降序复合索引消除海量流水回表与 `Using filesort`（充值水位点查实测加速 **`4,114.20x`**）；内置确定性故障注入 `mock_upstream`、控制面造数 `seed_demo.py` 与 Locust 全链路实测套件 | [BENCHMARK_REPORT.md](./docs/BENCHMARK_REPORT.md) |
 
 ---
 
@@ -392,6 +405,58 @@ docker compose --profile app up -d --wait workers
   - **进程内实时指标**：`fluxgate_http_requests_total{method,route,status}`、`fluxgate_http_request_duration_seconds{method,route}`、`fluxgate_proxy_requests_total{model,channel_id,outcome,status}`、`fluxgate_proxy_ttft_seconds{model,channel_id}`、`fluxgate_router_failover_total{model,from_channel_id,reason}`、`fluxgate_circuit_breaker_transitions_total{channel_id,to_state}`、`fluxgate_ratelimit_rejected_total{dimension}`、`fluxgate_quota_rejected_total{reason}`。
   - **Redis 实时抓取与跨进程对账指标**（`1s` 超时尽力采集，Redis 故障时置 `fluxgate_redis_scrape_up=0` 仍正常返回 `200`）：Stream 积压与 Pending 条数（`fluxgate_stream_backlog_entries`、`fluxgate_stream_pending_entries`）、熔断器当前状态（`fluxgate_circuit_breaker_state`）以及由 `metrics:reconciler` 桥接的对账累计回收/漂移发现/漂移修复与最大偏差指标（`fluxgate_reconciler_*`）。
 
+### 9. 快速初始化演示环境与 Locust 压测（M6）
+
+项目内置完整的控制面初始化造数工具、Locust 混合流式压测套件、一键全链路实测运行器与 MySQL 8.0 慢 SQL `EXPLAIN ANALYZE` 审计工具（详见 [压测与 SQL 调优实测报告 (docs/BENCHMARK_REPORT.md)](./docs/BENCHMARK_REPORT.md)）。
+
+#### 一键初始化演示环境与交互式 / 无头 Locust 压测
+
+```powershell
+$env:PYTHONPATH = "$PWD\src;$PWD"
+
+# 1. 通过管理端 API 一键初始化模型定价、主/备 Mock 渠道映射、租户充值与 API Key（控制台默认脱敏展示）
+python scripts/seed_demo.py `
+  --gateway-url http://127.0.0.1:8000 `
+  --primary-upstream-url http://127.0.0.1:8001 `
+  --tenants 4 `
+  --balance-micros 500000000 `
+  --output-json benchmarks/results/demo_seed.json
+
+# 2A. 启动 Locust Web UI（默认 http://127.0.0.1:8089，70% SSE 流式 + 25% 同步 JSON + 5% /v1/models）
+$env:BENCH_SEED_FILE = "benchmarks/results/demo_seed.json"
+locust -f benchmarks/locustfile.py --host http://127.0.0.1:8000
+
+# 2B. 或以 Headless 模式执行命令行并发压测（独立统计 SSE 首包延迟 chat_sse_ttft）
+python -m locust -f benchmarks/locustfile.py --headless `
+  --host http://127.0.0.1:8000 -u 50 -r 50 --run-time 12s
+```
+
+#### 一键复现全套实测矩阵与慢 SQL `EXPLAIN ANALYZE` 审计
+
+```powershell
+# 在已启动 MySQL 8.0 + Redis 7 并执行 alembic upgrade head 的环境下：
+$env:PYTHONPATH = "$PWD\src;$PWD"
+
+# 实测 A：60,000+ 行多租户倾斜数据集下对比 0002 与 0003 复合索引的 EXPLAIN / EXPLAIN ANALYZE
+python scripts/explain_audit.py --rows 60000 --output benchmarks/results/explain_audit.json
+
+# 实测 B：自动拉起隔离网关 + 后台三 Worker + 主备 Mock 上游，运行四大实测套件并自动清理测试数据
+# （传 --quick 可在约 10~15s 内完成快速冒烟验证；不传 --quick 运行完整标准档）
+python scripts/run_benchmark.py --output benchmarks/results/latest_benchmark.json
+```
+
+#### 本机全规模真实实测亮点摘要
+
+> 硬件与运行基准：`Intel Core i7-13700H`（14C/20T, 16 GB RAM）· `Windows 11` + `Docker Desktop 29.9.3` · 单进程 `Uvicorn` 网关 + 独立后台 `workers` 进程 + 双 `mock_upstream`（`first_token_delay_ms=5`）· `Python 3.12.16` · `MySQL 8.0.46` · `Redis 7.4.12` · `Locust 2.47.0`。完整原始数据见 [`benchmarks/results/latest_benchmark.json`](./benchmarks/results/latest_benchmark.json) 与 [`benchmarks/results/explain_audit.json`](./benchmarks/results/explain_audit.json)。
+
+| 实测维度 | 实测场景与负载配置 | 核心真实指标结果 |
+| :--- | :--- | :--- |
+| **混合负载稳态吞吐** | Locust `20 / 50 / 100` 并发阶梯（70% SSE 流式 + 25% 同步 + 5% `/v1/models`，零等待） | `20u` 达单进程峰值 **`125.697 QPS`**（整体 P50 `158.169ms`、P95 `197.341ms`、P99 `216.661ms`；`chat_sse_ttft` P50 `160.0ms`、P95 `200.0ms`、P99 `210.0ms`）；全阶梯累计 `3,750` 次 HTTP 请求**错误率 `0.00%`**，`3,829` 笔代理对话异步排空 **100% 零丢账** |
+| **多维原子限流精准度** | RPM（限 `20` 发 `50`）、TPM（桶容 `339` 发 `10×113`）、并发流租约（限 `4` 发 `16` SSE） | RPM **`20` 放行 / `30` 拦截 (`429`)**、TPM **`3` 放行 / `7` 拦截 (`429`)**、并发流 **`4` 放行 / `12` 拦截 (`429`)**，三维拦截准确率均 **`100.0%`**，流结束后 `ZCARD conc:tenant == 0` 零租约泄漏 |
+| **紧预算“零超扣”证明** | `5` 租户（初始各 `1,177` 微元，单次 `max_freeze=290` 微元）并发抢购 `150` 混合请求 | `30` 成功 (`200`) / `120` 拦截 (`402 insufficient_quota`)；`10ms` 高频在途采样 `383` 次最低热余额 **`7` 微元（负值次数 `0`）**；落库后 `MySQL.balance == Redis.balance == 277`，三方账实偏差 **`0` 微元**，`Reconciler` 巡检 `12` 活跃租户漂移数 **`0`** |
+| **无感故障转移与熔断自愈** | 主渠道注入 `100% HTTP 500`（阈值 `5`、冷却 `3s`）及恢复后 `20` 并发冲击 `HALF_OPEN` | 故障期 `25/25` 与恢复期 `20/20` **客户端成功率 `100.0%`**；前 `5` 笔首包前切备（`fallback_count=1`）触发 `OPEN` 后主渠道零流量（后 `20` 笔 `fallback_count=0`）；冷却到期 `20` 并发下**严格仅放行 `1` 个探测请求**恢复 `CLOSED` |
+| **慢 SQL 复合索引调优** | `60,001` 行 `quota_ledgers` + `60,050` 行 `request_logs`（`0002` vs `0003` `EXPLAIN ANALYZE`） | Q1 充值水位点查 `28.1000ms → 0.0068ms`（**`4,114.20x`**，覆盖索引 `rows=1`）；Q2 按类型账单分页 `14.1000ms → 0.0102ms`（**`1,382.35x`**）；Q3 低频租户日志分页 `0.0608ms → 0.0335ms`（**`1.81x`**，消除 `Using filesort`）；Q4 跨租户聚合 `12.3000ms → 3.7100ms`（**`3.32x`**，扫描行降 `93.33%`） |
+
 ---
 
 ## 代码检查与测试
@@ -403,8 +468,8 @@ docker compose --profile app up -d --wait workers
 ruff check .
 ruff format --check .
 
-# 静态类型检查（strict 模式）
-mypy src tests mock_upstream
+# 静态类型检查（strict 模式，自动覆盖 src / tests / mock_upstream / benchmarks / scripts）
+mypy
 
 # 运行单元测试（无需启动 Docker 依赖）
 pytest -m "not integration and not e2e"
@@ -420,3 +485,5 @@ pytest -m "integration or e2e"
 ## 文档导航
 
 - [开发规格说明书 (DEV_SPEC.md)](./DEV_SPEC.md)
+- [系统架构全景设计文档 (docs/ARCHITECTURE.md)](./docs/ARCHITECTURE.md)
+- [全链路性能实测与慢 SQL 调优报告 (docs/BENCHMARK_REPORT.md)](./docs/BENCHMARK_REPORT.md)

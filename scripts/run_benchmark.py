@@ -360,8 +360,8 @@ async def _wait_workers_drained(
     *,
     tenant_ids: Sequence[int],
     expected_consume_count: int | None = None,
-    timeout_s: float = 20.0,
-) -> None:
+    timeout_s: float = 120.0,
+) -> tuple[int, int]:
     """等待在途预占归零、Redis Streams 消费组全部 ACK 排空且 MySQL 流水/日志行数稳定。"""
     deadline = time.perf_counter() + timeout_s
     stable_streak = 0
@@ -409,7 +409,7 @@ async def _wait_workers_drained(
             if cur_counts == last_counts:
                 stable_streak += 1
                 if stable_streak >= 2:
-                    return
+                    return cur_counts
             else:
                 stable_streak = 1
         else:
@@ -479,6 +479,8 @@ async def _run_suite_1_locust_ladder(
     gateway_url: str,
     admin_token: str,
     primary_mock_url: str,
+    session_factory: async_sessionmaker[AsyncSession],
+    redis_client: Redis,
     temp_dir: Path,
     base_env: Mapping[str, str],
     quick: bool,
@@ -601,10 +603,27 @@ async def _run_suite_1_locust_ladder(
             }
         )
 
+    # 排空套件 1 异步账务与请求日志队列，避免后台落库 I/O 干扰后续套件并核验零丢账
+    drain_t0 = time.perf_counter()
+    s1_tids = [t.tenant_id for t in manifest.tenants]
+    s1_ledger_cnt, s1_reqlog_cnt = await _wait_workers_drained(
+        session_factory,
+        redis_client,
+        tenant_ids=s1_tids,
+        expected_consume_count=None,
+        timeout_s=180.0,
+    )
+    drain_elapsed_s = round(time.perf_counter() - drain_t0, 3)
+
     return {
         "mock_config": applied_mock_cfg,
         "task_weights": {"stream": 70, "sync": 25, "models": 5},
         "steps": step_reports,
+        "async_persistence_drain": {
+            "drain_elapsed_seconds": drain_elapsed_s,
+            "persisted_consume_ledgers": s1_ledger_cnt,
+            "persisted_request_logs": s1_reqlog_cnt,
+        },
         "all_steps_zero_failures": all(s["failure_count"] == 0 for s in step_reports),
     }
 
@@ -619,6 +638,7 @@ async def _run_suite_2_rate_limits(
     gateway_url: str,
     admin_token: str,
     primary_mock_url: str,
+    session_factory: async_sessionmaker[AsyncSession],
     redis_client: Redis,
 ) -> dict[str, Any]:
     limits = httpx.Limits(max_connections=200, max_keepalive_connections=100)
@@ -819,6 +839,19 @@ async def _run_suite_2_rate_limits(
                 f"Concurrency lease leaked: ZCARD {conc_key_redis} == {final_zcard} != 0"
             )
 
+        s2_tids = [
+            rpm_seed.tenants[0].tenant_id,
+            tpm_seed.tenants[0].tenant_id,
+            conc_tid,
+        ]
+        await _wait_workers_drained(
+            session_factory,
+            redis_client,
+            tenant_ids=s2_tids,
+            expected_consume_count=rpm_200 + tpm_200 + conc_200,
+            timeout_s=60.0,
+        )
+
     return {
         "rpm_sliding_window": {
             "rpm_limit": 20,
@@ -980,7 +1013,7 @@ async def _run_suite_3_zero_overdraft(
         redis_client,
         tenant_ids=tenant_ids,
         expected_consume_count=status_200,
-        timeout_s=25.0,
+        timeout_s=120.0,
     )
 
     # 显式触发一轮 Reconciler.run_once() 对账核验
@@ -1098,6 +1131,7 @@ async def _run_suite_4_failover_and_circuit_breaker(
     admin_token: str,
     primary_mock_url: str,
     backup_mock_url: str,
+    session_factory: async_sessionmaker[AsyncSession],
     redis_client: Redis,
     cb_failure_threshold: int,
     cb_open_cooldown_seconds: int,
@@ -1283,6 +1317,44 @@ async def _run_suite_4_failover_and_circuit_breaker(
         if not post_primary_verified:
             raise AssertionError("Post-recovery traffic did not route back to primary channel")
 
+        ha_tid = ha_seed.tenants[0].tenant_id
+        expected_ha_total = stage_a_200 + stage_b_200 + 1
+        await _wait_workers_drained(
+            session_factory,
+            redis_client,
+            tenant_ids=[ha_tid],
+            expected_consume_count=expected_ha_total,
+            timeout_s=60.0,
+        )
+        async with session_factory() as session:
+            fb_rows = (
+                await session.execute(
+                    select(
+                        RequestLog.fallback_count,
+                        RequestLog.channel_id,
+                        func.count(RequestLog.id),
+                    )
+                    .where(RequestLog.tenant_id == ha_tid)
+                    .group_by(RequestLog.fallback_count, RequestLog.channel_id)
+                )
+            ).all()
+
+        fb_1_count = sum(int(cnt) for fb, _cid, cnt in fb_rows if int(fb) == 1)
+        fb_0_count = sum(int(cnt) for fb, _cid, cnt in fb_rows if int(fb) == 0)
+        logged_primary_count = sum(
+            int(cnt) for _fb, cid, cnt in fb_rows if cid is not None and int(cid) == primary_cid
+        )
+        logged_backup_count = sum(
+            int(cnt) for _fb, cid, cnt in fb_rows if cid is not None and int(cid) == backup_cid
+        )
+        if fb_1_count != cb_failure_threshold or fb_0_count != (
+            expected_ha_total - cb_failure_threshold
+        ):
+            raise AssertionError(
+                f"Unexpected Suite 4 fallback_count distribution in request_logs: "
+                f"fb=1:{fb_1_count}, fb=0:{fb_0_count}"
+            )
+
     return {
         "primary_channel_id": primary_cid,
         "backup_channel_id": backup_cid,
@@ -1308,6 +1380,13 @@ async def _run_suite_4_failover_and_circuit_breaker(
             "primary_probe_requests": primary_probe_count,
             "backup_routed_requests": backup_routed_b,
             "circuit_state_after": state_after_b,
+        },
+        "request_logs_audit": {
+            "total_logged_requests": fb_1_count + fb_0_count,
+            "fallback_count_1_during_trip": fb_1_count,
+            "fallback_count_0_fast_skip_and_recovered": fb_0_count,
+            "logged_primary_channel_requests": logged_primary_count,
+            "logged_backup_channel_requests": logged_backup_count,
         },
         "post_recovery_primary_verified": post_primary_verified,
         "all_assertions_passed": True,
@@ -1479,6 +1558,8 @@ async def run_all_benchmarks(
                     gateway_url=gateway_url,
                     admin_token=admin_token,
                     primary_mock_url=primary_url,
+                    session_factory=session_factory,
+                    redis_client=redis_client,
                     temp_dir=tmp_dir,
                     base_env=shared_env,
                     quick=quick,
@@ -1487,6 +1568,7 @@ async def run_all_benchmarks(
                     gateway_url=gateway_url,
                     admin_token=admin_token,
                     primary_mock_url=primary_url,
+                    session_factory=session_factory,
                     redis_client=redis_client,
                 )
                 suite_3 = await _run_suite_3_zero_overdraft(
@@ -1502,6 +1584,7 @@ async def run_all_benchmarks(
                     admin_token=admin_token,
                     primary_mock_url=primary_url,
                     backup_mock_url=backup_url,
+                    session_factory=session_factory,
                     redis_client=redis_client,
                     cb_failure_threshold=cb_threshold,
                     cb_open_cooldown_seconds=cb_cooldown_s,

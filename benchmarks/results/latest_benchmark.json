@@ -1,0 +1,513 @@
+{
+  "run_id": "5ff087b3-d118-49ff-b284-a2d825ecb75a",
+  "generated_at": "2026-11-30T12:19:11.709052+00:00",
+  "mode": "standard",
+  "environment": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "system": "Windows",
+    "python_version": "3.12.16",
+    "cpu_count": 20,
+    "mysql_version": "8.0.46",
+    "redis_version": "7.4.12",
+    "locust_version": "2.47.0",
+    "mock_config": {
+      "first_token_delay_ms": 5,
+      "first_token_jitter_ms": 0,
+      "tokens_per_second": 0.0,
+      "output_tokens": 16,
+      "include_usage": true
+    },
+    "gateway_settings": {
+      "topology": "1x gateway (uvicorn) + 1x workers + 2x mock_upstream",
+      "mysql_pool_size": 20,
+      "mysql_max_overflow": 30,
+      "redis_max_connections": 200,
+      "cb_window_seconds": 60,
+      "cb_failure_threshold": 5,
+      "cb_open_cooldown_seconds": 3,
+      "router_max_retries": 2,
+      "router_failover_timeout_seconds": 30.0,
+      "billing_block_ms": 200,
+      "log_writer_flush_interval_ms": 200,
+      "reconciler_interval_seconds": 60
+    }
+  },
+  "suites": {
+    "suite_1_throughput_latency": {
+      "mock_config": {
+        "first_token_delay_ms": 5,
+        "first_token_jitter_ms": 0,
+        "tokens_per_second": 0.0,
+        "output_tokens": 16,
+        "output_text": null,
+        "include_usage": true,
+        "faults": {
+          "rate_limit_prob": 0.0,
+          "server_error_prob": 0.0,
+          "timeout_prob": 0.0,
+          "midstream_abort_prob": 0.0,
+          "abort_after_tokens": 5,
+          "timeout_hold_ms": 60000
+        },
+        "seed": null
+      },
+      "task_weights": {
+        "stream": 70,
+        "sync": 25,
+        "models": 5
+      },
+      "steps": [
+        {
+          "users": 20,
+          "duration_s": 12,
+          "locust_exit_code": 0,
+          "total_requests": 1389,
+          "failure_count": 0,
+          "failure_rate": 0.0,
+          "actual_qps": 125.697,
+          "latency_ms": {
+            "min": 42.199,
+            "avg": 157.752,
+            "p50": 158.169,
+            "p95": 197.341,
+            "p99": 216.661,
+            "max": 263.354
+          },
+          "chat_sse_ttft_count": 920,
+          "chat_sse_ttft_ms": {
+            "min": 122.212,
+            "avg": 162.815,
+            "p50": 160.0,
+            "p95": 200.0,
+            "p99": 210.0,
+            "max": 257.514
+          },
+          "expected_429_count": 0,
+          "expected_402_count": 0,
+          "endpoints": {
+            "POST /v1/chat/completions [stream]": {
+              "method": "POST",
+              "name": "/v1/chat/completions [stream]",
+              "request_count": 920,
+              "failure_count": 0,
+              "requests_per_s": 83.255,
+              "failures_per_s": 0.0,
+              "latency_ms": {
+                "min": 122.443,
+                "avg": 163.242,
+                "p50": 160.0,
+                "p95": 200.0,
+                "p99": 210.0,
+                "max": 257.7
+              }
+            },
+            "POST /v1/chat/completions [sync]": {
+              "method": "POST",
+              "name": "/v1/chat/completions [sync]",
+              "request_count": 401,
+              "failure_count": 0,
+              "requests_per_s": 36.288,
+              "failures_per_s": 0.0,
+              "latency_ms": {
+                "min": 128.288,
+                "avg": 162.755,
+                "p50": 160.0,
+                "p95": 190.0,
+                "p99": 230.0,
+                "max": 263.354
+              }
+            },
+            "GET /v1/models": {
+              "method": "GET",
+              "name": "/v1/models",
+              "request_count": 68,
+              "failure_count": 0,
+              "requests_per_s": 6.154,
+              "failures_per_s": 0.0,
+              "latency_ms": {
+                "min": 42.199,
+                "avg": 53.966,
+                "p50": 53.0,
+                "p95": 65.0,
+                "p99": 75.0,
+                "max": 74.748
+              }
+            }
+          },
+          "metrics_snapshot": {
+            "fluxgate_http_requests_total": 1497.0,
+            "fluxgate_proxy_requests_total": 1404.0,
+            "fluxgate_ratelimit_rejected_total": 0.0,
+            "fluxgate_quota_rejected_total": 0.0,
+            "fluxgate_redis_scrape_up": 1.0,
+            "stream_backlog_entries": {
+              "billing_ledger": 810.0,
+              "request_logs": 1404.0,
+              "billing_dlq": 0.0
+            },
+            "stream_pending_entries": {
+              "fluxgate_stream_pending_entries{group=\"fluxgate_billing\",stream=\"billing_ledger\"}": 47.0,
+              "fluxgate_stream_pending_entries{group=\"fluxgate_request_logs\",stream=\"request_logs\"}": 0.0
+            }
+          }
+        },
+        {
+          "users": 50,
+          "duration_s": 12,
+          "locust_exit_code": 0,
+          "total_requests": 1226,
+          "failure_count": 0,
+          "failure_rate": 0.0,
+          "actual_qps": 111.237,
+          "latency_ms": {
+            "min": 62.644,
+            "avg": 438.96,
+            "p50": 423.076,
+            "p95": 644.813,
+            "p99": 787.827,
+            "max": 1157.887
+          },
+          "chat_sse_ttft_count": 870,
+          "chat_sse_ttft_ms": {
+            "min": 212.075,
+            "avg": 453.988,
+            "p50": 430.0,
+            "p95": 650.0,
+            "p99": 800.0,
+            "max": 1157.707
+          },
+          "expected_429_count": 0,
+          "expected_402_count": 0,
+          "endpoints": {
+            "POST /v1/chat/completions [stream]": {
+              "method": "POST",
+              "name": "/v1/chat/completions [stream]",
+              "request_count": 870,
+              "failure_count": 0,
+              "requests_per_s": 78.937,
+              "failures_per_s": 0.0,
+              "latency_ms": {
+                "min": 212.279,
+                "avg": 454.271,
+                "p50": 430.0,
+                "p95": 650.0,
+                "p99": 800.0,
+                "max": 1157.887
+              }
+            },
+            "POST /v1/chat/completions [sync]": {
+              "method": "POST",
+              "name": "/v1/chat/completions [sync]",
+              "request_count": 298,
+              "failure_count": 0,
+              "requests_per_s": 27.038,
+              "failures_per_s": 0.0,
+              "latency_ms": {
+                "min": 273.715,
+                "avg": 455.92,
+                "p50": 440.0,
+                "p95": 640.0,
+                "p99": 760.0,
+                "max": 838.388
+              }
+            },
+            "GET /v1/models": {
+              "method": "GET",
+              "name": "/v1/models",
+              "request_count": 58,
+              "failure_count": 0,
+              "requests_per_s": 5.262,
+              "failures_per_s": 0.0,
+              "latency_ms": {
+                "min": 62.644,
+                "avg": 122.143,
+                "p50": 120.0,
+                "p95": 150.0,
+                "p99": 160.0,
+                "max": 159.614
+              }
+            }
+          },
+          "metrics_snapshot": {
+            "fluxgate_http_requests_total": 2845.0,
+            "fluxgate_proxy_requests_total": 2692.0,
+            "fluxgate_ratelimit_rejected_total": 0.0,
+            "fluxgate_quota_rejected_total": 0.0,
+            "fluxgate_redis_scrape_up": 1.0,
+            "stream_backlog_entries": {
+              "billing_ledger": 1598.0,
+              "request_logs": 2692.0,
+              "billing_dlq": 0.0
+            },
+            "stream_pending_entries": {
+              "fluxgate_stream_pending_entries{group=\"fluxgate_billing\",stream=\"billing_ledger\"}": 48.0,
+              "fluxgate_stream_pending_entries{group=\"fluxgate_request_logs\",stream=\"request_logs\"}": 36.0
+            }
+          }
+        },
+        {
+          "users": 100,
+          "duration_s": 12,
+          "locust_exit_code": 0,
+          "total_requests": 1135,
+          "failure_count": 0,
+          "failure_rate": 0.0,
+          "actual_qps": 94.22,
+          "latency_ms": {
+            "min": 100.169,
+            "avg": 998.286,
+            "p50": 868.062,
+            "p95": 1882.665,
+            "p99": 2655.468,
+            "max": 3388.849
+          },
+          "chat_sse_ttft_count": 766,
+          "chat_sse_ttft_ms": {
+            "min": 298.735,
+            "avg": 1034.059,
+            "p50": 880.0,
+            "p95": 1900.0,
+            "p99": 2800.0,
+            "max": 3388.713
+          },
+          "expected_429_count": 0,
+          "expected_402_count": 0,
+          "endpoints": {
+            "POST /v1/chat/completions [stream]": {
+              "method": "POST",
+              "name": "/v1/chat/completions [stream]",
+              "request_count": 766,
+              "failure_count": 0,
+              "requests_per_s": 63.588,
+              "failures_per_s": 0.0,
+              "latency_ms": {
+                "min": 298.948,
+                "avg": 1034.329,
+                "p50": 880.0,
+                "p95": 1900.0,
+                "p99": 2800.0,
+                "max": 3388.849
+              }
+            },
+            "POST /v1/chat/completions [sync]": {
+              "method": "POST",
+              "name": "/v1/chat/completions [sync]",
+              "request_count": 307,
+              "failure_count": 0,
+              "requests_per_s": 25.485,
+              "failures_per_s": 0.0,
+              "latency_ms": {
+                "min": 349.895,
+                "avg": 1066.999,
+                "p50": 960.0,
+                "p95": 1900.0,
+                "p99": 2500.0,
+                "max": 2739.191
+              }
+            },
+            "GET /v1/models": {
+              "method": "GET",
+              "name": "/v1/models",
+              "request_count": 62,
+              "failure_count": 0,
+              "requests_per_s": 5.147,
+              "failures_per_s": 0.0,
+              "latency_ms": {
+                "min": 100.169,
+                "avg": 212.737,
+                "p50": 210.0,
+                "p95": 280.0,
+                "p99": 480.0,
+                "max": 479.609
+              }
+            }
+          },
+          "metrics_snapshot": {
+            "fluxgate_http_requests_total": 4044.0,
+            "fluxgate_proxy_requests_total": 3829.0,
+            "fluxgate_ratelimit_rejected_total": 0.0,
+            "fluxgate_quota_rejected_total": 0.0,
+            "fluxgate_redis_scrape_up": 1.0,
+            "stream_backlog_entries": {
+              "billing_ledger": 1935.0,
+              "request_logs": 3829.0,
+              "billing_dlq": 0.0
+            },
+            "stream_pending_entries": {
+              "fluxgate_stream_pending_entries{group=\"fluxgate_billing\",stream=\"billing_ledger\"}": 14.0,
+              "fluxgate_stream_pending_entries{group=\"fluxgate_request_logs\",stream=\"request_logs\"}": 18.0
+            }
+          }
+        }
+      ],
+      "async_persistence_drain": {
+        "drain_elapsed_seconds": 34.893,
+        "persisted_consume_ledgers": 3829,
+        "persisted_request_logs": 3829
+      },
+      "all_steps_zero_failures": true
+    },
+    "suite_2_rate_limit_accuracy": {
+      "rpm_sliding_window": {
+        "rpm_limit": 20,
+        "concurrent_requests": 50,
+        "status_200_count": 20,
+        "status_429_count": 30,
+        "accuracy": 1.0
+      },
+      "tpm_token_bucket": {
+        "single_request_est_tokens": 113,
+        "tpm_limit": 339,
+        "concurrent_requests": 10,
+        "status_200_count": 3,
+        "status_429_count": 7,
+        "accuracy": 1.0
+      },
+      "tenant_concurrency_lease": {
+        "tenant_id": 7,
+        "concurrency_limit": 4,
+        "concurrent_sse_streams": 16,
+        "status_200_count": 4,
+        "status_429_count": 12,
+        "final_conc_zcard": 0,
+        "zero_lease_leak": true
+      },
+      "all_assertions_passed": true
+    },
+    "suite_3_zero_overdraft_invariant": {
+      "tenant_count": 5,
+      "total_requests_sent": 150,
+      "stream_requests_sent": 75,
+      "sync_requests_sent": 75,
+      "prompt_tokens_estimated": 17,
+      "max_freeze_micros": 290,
+      "initial_balance_per_tenant_micros": 1177,
+      "status_200_count": 30,
+      "status_402_count": 120,
+      "unexpected_status_count": 0,
+      "redis_balance_sampling": {
+        "interval_ms": 10,
+        "sample_ticks": 123,
+        "total_tenant_samples": 383,
+        "min_sampled_redis_balance_micros": 7,
+        "negative_sample_count": 0
+      },
+      "reconciler": {
+        "lock_acquired": true,
+        "tenants_checked": 12,
+        "drift_detected_count": 0,
+        "tenants_repaired": 0,
+        "max_abs_drift_micros": 0
+      },
+      "audit": {
+        "passed": true,
+        "min_sampled_redis_balance_micros": 7,
+        "negative_sample_count": 0,
+        "reconciler_drift_count": 0,
+        "max_discrepancy_micros": 0,
+        "violations": [],
+        "tenants": [
+          {
+            "tenant_id": 8,
+            "initial_balance_micros": 1177,
+            "final_mysql_balance_micros": 277,
+            "final_redis_balance_micros": 277,
+            "mysql_deducted_micros": 900,
+            "consume_ledger_sum_micros": 900,
+            "consume_ledger_count": 6,
+            "request_log_cost_sum_micros": 900,
+            "request_log_count": 6,
+            "discrepancy_micros": 0
+          },
+          {
+            "tenant_id": 9,
+            "initial_balance_micros": 1177,
+            "final_mysql_balance_micros": 277,
+            "final_redis_balance_micros": 277,
+            "mysql_deducted_micros": 900,
+            "consume_ledger_sum_micros": 900,
+            "consume_ledger_count": 6,
+            "request_log_cost_sum_micros": 900,
+            "request_log_count": 6,
+            "discrepancy_micros": 0
+          },
+          {
+            "tenant_id": 10,
+            "initial_balance_micros": 1177,
+            "final_mysql_balance_micros": 277,
+            "final_redis_balance_micros": 277,
+            "mysql_deducted_micros": 900,
+            "consume_ledger_sum_micros": 900,
+            "consume_ledger_count": 6,
+            "request_log_cost_sum_micros": 900,
+            "request_log_count": 6,
+            "discrepancy_micros": 0
+          },
+          {
+            "tenant_id": 11,
+            "initial_balance_micros": 1177,
+            "final_mysql_balance_micros": 277,
+            "final_redis_balance_micros": 277,
+            "mysql_deducted_micros": 900,
+            "consume_ledger_sum_micros": 900,
+            "consume_ledger_count": 6,
+            "request_log_cost_sum_micros": 900,
+            "request_log_count": 6,
+            "discrepancy_micros": 0
+          },
+          {
+            "tenant_id": 12,
+            "initial_balance_micros": 1177,
+            "final_mysql_balance_micros": 277,
+            "final_redis_balance_micros": 277,
+            "mysql_deducted_micros": 900,
+            "consume_ledger_sum_micros": 900,
+            "consume_ledger_count": 6,
+            "request_log_cost_sum_micros": 900,
+            "request_log_count": 6,
+            "discrepancy_micros": 0
+          }
+        ]
+      },
+      "all_invariants_passed": true
+    },
+    "suite_4_failover_and_circuit_breaker": {
+      "primary_channel_id": 6,
+      "backup_channel_id": 7,
+      "cb_failure_threshold": 5,
+      "cb_open_cooldown_seconds": 3,
+      "stage_a_fault_injection": {
+        "requests_sent": 25,
+        "status_200_count": 25,
+        "client_success_rate": 1.0,
+        "circuit_state_after_threshold": "open",
+        "circuit_state_after": "open",
+        "primary_requests_during_trip": 5,
+        "primary_requests_while_open": 0,
+        "primary_requests_total": 5,
+        "backup_requests_delta": 25
+      },
+      "stage_b_half_open_recovery": {
+        "requests_sent": 20,
+        "status_200_count": 20,
+        "client_success_rate": 1.0,
+        "primary_probe_requests": 1,
+        "backup_routed_requests": 19,
+        "circuit_state_after": "closed"
+      },
+      "request_logs_audit": {
+        "total_logged_requests": 46,
+        "fallback_count_1_during_trip": 5,
+        "fallback_count_0_fast_skip_and_recovered": 41,
+        "logged_primary_channel_requests": 2,
+        "logged_backup_channel_requests": 44
+      },
+      "post_recovery_primary_verified": true,
+      "all_assertions_passed": true
+    }
+  },
+  "summary": {
+    "all_passed": true,
+    "total_elapsed_seconds": 86.487
+  }
+}

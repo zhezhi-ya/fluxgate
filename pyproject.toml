@@ -67,10 +67,19 @@ warn_return_any = true
 warn_unused_configs = true
 plugins = ["pydantic.mypy"]
 ignore_missing_imports = true
-files = ["src", "tests", "mock_upstream"]
+files = ["src", "tests", "mock_upstream", "benchmarks", "scripts"]
 
 [[tool.mypy.overrides]]
-module = ["fluxgate.*", "mock_upstream", "mock_upstream.*"]
+module = [
+    "fluxgate.*",
+    "mock_upstream",
+    "mock_upstream.*",
+    "benchmarks",
+    "benchmarks.*",
+    "explain_audit",
+    "run_benchmark",
+    "seed_demo",
+]
 ignore_missing_imports = false
 
 [tool.pytest.ini_options]
