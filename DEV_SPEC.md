@@ -458,6 +458,83 @@ fluxgate/                              # 工作区根目录 (H:\Project\后端)
 - **任务 A（数据面预冻结/结算 + 充值水位 + 管理端账单游标分页）**：`core/billing/{__init__,pricing,quota_manager}.py`、`storage/redis/lua/{incrby_if_exists,quota_init_balance,quota_prefreeze,quota_settle,quota_renew}.lua`、`storage/redis/balance_sync.py`、`api/v1/chat.py`、`api/deps.py`、`main.py`、`api/admin/{__init__,tenants,pricing,analytics}.py`、`api/admin/schemas/analytics.py`、`storage/mysql/repositories/ledgers.py`、`tests/dataplane_support.py` 及对应单元/集成测试。
 - **任务 B（异步账务 Worker + 对账回收 Worker + M4 Worker 配置）**：`workers/{__init__,__main__,billing_consumer,reconciler}.py`、`storage/mysql/repositories/billing_sink.py`、`storage/redis/lua/{quota_reclaim,quota_repair_balance}.lua`、`config.py`、`.env.example`、`docker-compose.yml`、`README.md`、`tests/unit/test_deploy_config_sync.py` 及对应单元/集成测试。两任务文件集合完全正交，互不修改对方文件。
 
+### 6.11 M5 契约：加权路由与分布式三态熔断 + 日志批写流水线 + 统计报表与 `/metrics`（v1.7 新增，M5 并行开发的唯一依据）
+
+#### 6.11.1 加权优先级路由与首包前跨渠道故障转移（`core/router` + `core/proxy` + `api/v1/chat.py`）
+
+- **单次预冻结、共享 `Reservation` 原则**：
+  - 请求顺序：`Key 鉴权 → 解析请求体 → PricingCache 查询 → Token 估算 → Limiter.acquire → load_candidates（查询所有 is_enabled 且映射了 logical_model 的候选渠道；为空返 404 model_not_found）→ 校验 pricing 非空（否则 503 pricing_not_configured）→ 校验存在可解密密钥的候选渠道（若 FERNET_KEY 非法或全部候选密文损坏则 fail-fast 503 service_unavailable；若仅个别渠道密文损坏则剔除该渠道并打 WARNING）→ QuotaManager.prefreeze（仅执行 1 次！）→ lease.handoff_to_settlement() → ProxyResponse（内置 FailoverExecutor 首包前容错）`。
+  - **严禁在故障转移切换备用渠道时二次执行 `prefreeze` 或二次扣减限流租约**。结算时通过 `StreamResult(channel_id=final_channel_id, fallback_count=fallback_count, ...)` 将最终实际命中的 `channel_id`（全部候选被熔断器拦截未发起上游请求时为 `None`；多次尝试均失败时为最后一次尝试的 `channel_id`）与 `fallback_count` 写回 `reservation` 并调用 `quota_manager.settle_for_result(reservation, result, fallback_count=result.fallback_count)`。
+- **优先级分组与组内无放回加权随机（`core/router/load_balancer.py`）**：
+  - 保持 `channel_selector.py` 既有公开符号向后兼容；`load_balancer.py` 提供 `load_candidates(session, logical_model) -> list[Candidate]`（单次 JOIN 查询，选路完成后立即归还 DB 会话，流式与重试期间零 DB 连接占用）及按 `priority ASC` 分组、同组内按 `max(weight, 0)`（全 0 退化等权）无放回加权随机迭代候选序列的纯函数。
+- **首包前故障转移规则（`core/router/failover_executor.py`）**：
+  - **重试条件（仅限首包前，即尚未向客户端发送 HTTP 状态行/响应头）**：
+    - 可重试且计入熔断失败：上游 `429`、`5xx`、`401/403/407`（渠道密钥失效，映射 `502`）、首包/连接/写超时（`504`）、网络连接错误/DNS 或 SSRF 阻断（`502`）、流式首事件前 SSE 协议错误/空流/首事件错误对象、非流式响应超限或非法 JSON（`502`）。
+    - **不可重试且不计入熔断失败**：① 上游其他 `4xx`（如 `400/404/413/422`，客户端请求体语义错误，立即原样清洗返回客户端；若当前为 `HALF_OPEN` 探测请求则调用 `abort_probe` 释放探测槽）；② 客户端主动断连（`CancelledError` / `client_gone`，立即终止重试按 `499 client_disconnected` 收尾，若占用了 `HALF_OPEN` 探测槽则 `abort_probe`）；③ 全局上游连接池耗尽 `httpx.PoolTimeout`（`503 upstream_unavailable`，不归咎单渠道熔断）。
+    - **首包到达后（流式已收到首个合法 SSE 数据事件并发出 `200` 头）**：任何中途断流或协议错误**绝不重试**，沿用 M2 脱敏中断事件安全结束流并按已生成内容结算。
+  - **重试上限、总超时预算与 `fallback_count` 口径**：
+    - 单次请求最多发起 `1 + router_max_retries`（默认 `1 + 2 = 3`）次真实上游尝试，每次尝试在剩余候选集中经熔断器 `cb_acquire` 准入；**因处于 `OPEN` 或 `HALF_OPEN` 探测占用而被熔断器直接跳过的渠道不消耗 `router_max_retries` 次数，也不递增 `fallback_count`**。
+    - `fallback_count` 定义为：**单次请求在首包前发生可重试上游失败后实际切换备用渠道发起重试的次数**（首次上游请求即成功或直接失败未重试时为 `0`；第 1 渠道失败切第 2 渠道时为 `1`）。
+    - 首包前故障转移总预算为 `router_failover_timeout_seconds`（默认 `30.0s`）；每次上游尝试的首包超时取 `min(channel.timeout_ms / 1000.0, remaining_budget_s)`。预算耗尽则不再发起新重试，返回最后一次 `ProxyFailure`（无历史失败则返回 `504 upstream_timeout`）。
+    - 若未发起任何上游尝试且所有候选渠道均被熔断器拦截（`OPEN` 或 `HALF_OPEN` 探测在途），返回 **`503`** OpenAI 兼容错误体（`type="service_unavailable"`, `code="upstream_circuit_open"`），响应头附带整数秒 `Retry-After = max(1, ceil(min_retry_after_ms / 1000))`。
+    - 请求体内存释放：重试阶段按候选渠道动态构造 `UpstreamRequest`（替换各自的 `base_url`、`api_key`、`upstream_model`），一旦首包成功或放弃重试进入响应阶段，**立即释放原始请求体/payload 引用**，确保长连接 SSE 期间不驻留大请求体。
+
+#### 6.11.2 分布式三态熔断器与单探测 Lua 契约（`core/router/circuit_breaker.py` + `cb_acquire.lua` / `cb_record.lua`）
+
+- **Redis Key 规范（补充 7.2）**：
+  1. `cb:channel:{channel_id}`（Hash，兜底 `PEXPIRE = max(window_ms * 2, open_cooldown_ms * 10, 300_000)`）：字段 `state`（`"closed"` | `"open"` | `"half_open"`，Key 不存在视为 `"closed"`）、`epoch`（单调递增整数，防跨周期过期慢请求误伤）、`opened_at_ms`、`open_until_ms`、`probe_id`（当前持有 `HALF_OPEN` 唯一探测名额的 `attempt_id`）、`probe_expires_at_ms`（探测租约到期毫秒戳，防探测进程崩溃导致永久卡死 `HALF_OPEN`）。
+  2. `cb:failures:{channel_id}`（ZSET，`score = now_ms`，`member = attempt_id`，`PEXPIRE = window_ms + 60_000`）：`CLOSED` 态滑动窗口失败事件集合。所有时间戳统一取自 Lua 内 `redis.call('TIME')`。
+- **`cb_acquire.lua`**：
+  - `KEYS = [cb:channel:{cid}, cb:failures:{cid}]`，`ARGV = [attempt_id, open_cooldown_ms, probe_lease_ms, state_ttl_ms]`（其中 `probe_lease_ms = max(channel_timeout_ms + 5000, open_cooldown_ms)`）。
+  - 返回 `{allowed_code, mode_or_state, epoch, retry_after_ms}`：
+    - `state == "closed"` → `{1, "closed", epoch, 0}`（放行）；
+    - `state == "open"` 且 `now_ms < open_until_ms` → `{0, "open", epoch, open_until_ms - now_ms}`（拒绝）；
+    - `state == "open"` 且 `now_ms >= open_until_ms` → 原子切为 `state="half_open"`、写入 `probe_id=attempt_id` 与 `probe_expires_at_ms=now_ms+probe_lease_ms`，返回 `{2, "half_open", epoch, 0}`（放行唯一探测请求，且标记发生了 `open -> half_open` 转移）；
+    - `state == "half_open"`：若 `probe_id == ""` 或 `now_ms >= probe_expires_at_ms`（前序探测已释放或超时自愈），重新授予 `probe_id=attempt_id` 并返回 `{2, "half_open", epoch, 0}`；否则返回 `{0, "half_open", epoch, max(1, probe_expires_at_ms - now_ms)}`（拒绝并发探测）。
+- **`cb_record.lua`**：
+  - `KEYS = [cb:channel:{cid}, cb:failures:{cid}]`，`ARGV = [attempt_id, mode, acquire_epoch, event, window_ms, failure_threshold, open_cooldown_ms, state_ttl_ms]`，`event ∈ {"success", "failure", "abort_probe"}`。
+  - 返回 `{new_state, transitioned}`（`transitioned ∈ {0, 1}`）：
+    - `event == "abort_probe"`：仅当 `mode == "half_open" and cur_state == "half_open" and cur_probe == attempt_id` 时清空 `probe_id=""`、`probe_expires_at_ms="0"`（不改 `half_open` 状态、不计失败），返回 `{cur_state, 0}`；
+    - `mode == "half_open"`：仅当 `cur_state == "half_open" and cur_probe == attempt_id` 时生效——`success` 则 `epoch + 1`、置 `state="closed"`、清空 `probe_id` 并 `DEL cb:failures:{cid}`，返回 `{"closed", 1}`；`failure` 则 `epoch + 1`、置 `state="open"`、`open_until_ms = now_ms + open_cooldown_ms`、清空 `probe_id`，返回 `{"open", 1}`；
+    - `mode == "closed"`：`success` 返回 `{cur_state, 0}`；`failure` 时若 `tonumber(acquire_epoch) < cur_epoch` 或 `cur_state ~= "closed"`（跨周期滞后慢请求）直接忽略返回 `{cur_state, 0}`，否则在 `KEYS[2]` 中 `ZREMRANGEBYSCORE -inf (now_ms - window_ms)` + `ZADD now_ms attempt_id`，当 `ZCARD >= failure_threshold` 时 `epoch + 1`、置 `state="open"`、`open_until_ms = now_ms + open_cooldown_ms` 并返回 `{"open", 1}`。
+- **Redis 故障降级**：熔断器属于可用性治理层，若 Redis 不可用/超时，执行进程内 1s 短退避 + 单协程探测门闩，期间 `fail-open` 视为 `"closed"` 放行并限频 `WARNING`，绝不因熔断器 Redis 故障阻断健康上游。
+
+#### 6.11.3 请求日志异步批写 Worker 与管理端统计报表（`workers/log_batch_writer.py` + `api/admin/analytics.py`）
+
+- **`workers/log_batch_writer.py` + `storage/mysql/repositories/request_logs.py`**：
+  - 消费 `stream:request_logs`，消费者组固定为 `fluxgate_request_logs`（`XGROUP CREATE ... 0 MKSTREAM`）。启动时及每隔 `log_writer_autoclaim_interval_seconds(30)` 执行完整游标循环的 `XAUTOCLAIM`（空闲阈值 `log_writer_claim_idle_ms(60000)`，严禁在 `next_cursor != "0-0"` 且当页 `entries == []` 时提前 `break`）。
+  - **攒批策略**：内存缓冲达到 `log_writer_batch_size(200)` 条，或距离首条入缓冲达 `log_writer_flush_interval_ms(1000)` 毫秒时，执行单条多值 `INSERT INTO request_logs (...) VALUES ...` 批量入库，提交成功后批量 `XACK`。收到 `stop_event` 优雅停机时，**必须先将缓冲内残余日志 flush 入库并 `XACK` 后再退出**。
+  - **17 字段 → 15 列精确转换契约**：
+    - 剔除 `request_logs` 表不存在的 `internal_request_id` 与 `outcome` 两个字段；
+    - `request_id` 为空时回退 `internal_request_id`，截断 `[:191]`；`model` 截断 `[:128]`；
+    - `api_key_id`、`channel_id`、`ttft_ms` 遇到空字符串 `""` 必须转为 `None`（`NULL`）；
+    - `is_stream` 严格按 `val == "1"` 转布尔值（**严禁 `bool(val)`**）；
+    - `usage_source` 校验属于 `{"upstream", "estimated", "none"}`；`prompt_tokens`、`completion_tokens`、`latency_ms`、`fallback_count` 钳制在 `0..2_147_483_647`；`cost_micros` 为非负 `BIGINT`；
+    - `created_at_ms` 转换为 `datetime.fromtimestamp(int(v) / 1000.0, tz=UTC)` 写入 `created_at`。
+  - **单条毒丸隔离与尽力而为容错**：单条字段畸形消息在解析阶段单独剔除、`WARNING` 告警并立即 `XACK`，绝不连累同批其余合法日志；MySQL 批量写入瞬时异常时保留 PEL 待重试，超过 `log_writer_max_deliveries(3)` 次仍失败则 `WARNING`（`event=log_batch_dropped`）并 `XACK` 丢弃，不阻塞队列。
+  - 在 `workers/__init__.py`（`run_workers`）中为 `LogBatchWriter` 分配独立的阻塞读 Redis 连接池（`socket_timeout >= max(redis_socket_timeout, log_writer_flush_interval_ms / 1000 + 5)`），与 `BillingConsumer`、`Reconciler` 三任务协同运行与停机排空。
+- **管理端日志查询与按天/按模型聚合报表（扩展 `api/admin/analytics.py` 与 `schemas/analytics.py`）**：
+  1. `GET /admin/tenants/{tenant_id}/request-logs`（租户不存在返 404）与 `GET /admin/request-logs`：支持可选 `tenant_id`、`model`、`status_code`、`start_time`、`end_time`、`cursor`（`WHERE id < cursor ORDER BY id DESC`）、`limit(1..100)`，返回 `{items, next_cursor, has_more}`。
+  2. `GET /admin/tenants/{tenant_id}/analytics/usage`（租户不存在返 404）与 `GET /admin/analytics/usage`：支持可选 `tenant_id`、`model`、`start_date`（`YYYY-MM-DD` UTC，含）、`end_date`（`YYYY-MM-DD` UTC，含；`start_date > end_date` 返回 422）。过滤条件统一转写为半开时间区间 `created_at >= start_dt AND created_at < end_next_day_dt`（命中 `idx_tenant_created` 索引范围扫描，禁止在 `WHERE` 子句对列套 `DATE(created_at)` 函数！），按 `(CAST(created_at AS DATE), model)` 分组并按 `day DESC, model ASC` 排序，返回各桶统计（`day`、`model`、`total_requests`、`success_requests`、`error_requests`、`fallback_requests`、`prompt_tokens`、`completion_tokens`、`total_cost_micros`、`avg_latency_ms`、`avg_ttft_ms`）及全量汇总 `summary`。
+
+#### 6.11.4 Prometheus `/metrics` 可观测指标与跨进程对账桥接（`core/observability/metrics.py` + `api/ops.py`）
+
+- **`GET /metrics`（`api/ops.py`）**：公开运维探针端点（与 `/healthz`、`/readyz` 同级，无需 Bearer Token），返回标准 Prometheus 文本格式（`CONTENT_TYPE_LATEST`）。每次抓取前以 `timeout=1.0s` 尽力采集 Redis 实时状态（Redis 不可用时置 `fluxgate_redis_scrape_up = 0` 并正常返回 `200` 进程内指标，绝不抛 5xx）：
+  - Stream 积压与 Pending：`XLEN` 与 `XPENDING` 摘要更新 `fluxgate_stream_backlog_entries{stream}`（`billing_ledger` / `request_logs` / `billing_dlq`）与 `fluxgate_stream_pending_entries{stream, group}`；
+  - 熔断器状态：扫描 `cb:channel:*` 更新 `fluxgate_circuit_breaker_state{channel_id}`（`0`=closed、`1`=half_open、`2`=open；若 `state=="open"` 且当前已过 `open_until_ms` 仍按存储态或计算态一致展示）；
+  - **跨进程对账指标桥接（`metrics:reconciler` Redis Hash）**：因 `Reconciler` 运行于独立 `workers` 进程，`Reconciler.run_once()` 每轮结束时以 best-effort 写入 Redis Hash `metrics:reconciler`（`HINCRBY` 累加 `reclaimed_total`、`drift_detected_total`、`drift_repaired_total`；`HSET` 更新 `last_max_abs_drift_micros`、`last_run_timestamp_ms`），`GET /metrics` 读取该 Hash 同步暴露 `fluxgate_reconciler_reclaimed_total`、`fluxgate_reconciler_drift_detected_total`、`fluxgate_reconciler_drift_repaired_total`、`fluxgate_reconciler_last_max_drift_micros`。
+- **低基数标签铁律（防指标爆炸）**：**严禁**将 `request_id`、`internal_request_id`、`api_key_id`、`tenant_id` 或未匹配路由的原始 URL Path 放入任何 Prometheus Label！`MetricsMiddleware`（纯 ASGI 中间件，流式响应以响应完整结束计耗时）读取匹配后的路由模板 `scope["route"].path`，未命中路由统一归并为 `"unmatched"`。核心进程内指标：`fluxgate_http_requests_total{method,route,status}`、`fluxgate_http_request_duration_seconds{method,route}`、`fluxgate_proxy_requests_total{model,channel_id,outcome,status}`、`fluxgate_proxy_ttft_seconds{model,channel_id}`、`fluxgate_router_failover_total{model,from_channel_id,reason}`、`fluxgate_circuit_breaker_transitions_total{channel_id,to_state}`、`fluxgate_ratelimit_rejected_total{dimension}`、`fluxgate_quota_rejected_total{reason}`。
+
+#### 6.11.5 新增 M5 Settings 与零冲突文件所有权
+
+- **新增 M5 Settings（共 10 项，同步 `.env.example` / `docker-compose.yml` `gateway`+`workers` / `README.md` / `test_deploy_config_sync.py`）**：
+  - 路由与熔断（5 项）：`cb_window_seconds=60`、`cb_failure_threshold=5`、`cb_open_cooldown_seconds=30`、`router_max_retries=2`、`router_failover_timeout_seconds=30.0`；
+  - 日志批写 Worker（5 项）：`log_writer_batch_size=200`、`log_writer_flush_interval_ms=1000`、`log_writer_claim_idle_ms=60000`、`log_writer_autoclaim_interval_seconds=30`、`log_writer_max_deliveries=3`。
+- **M5 文件所有权（三阶段零重叠划分）**：
+  - **任务 0（配置与测试前缀基座，先行合入 `main`）**：`config.py`、`.env.example`、`docker-compose.yml`、`tests/itest_support.py`（`REDIS_TEST_PREFIXES` 补充 `"cb:"`、`"metrics:"`）、`tests/unit/test_deploy_config_sync.py`、`tests/unit/test_config_m5.py`、`README.md`（配置表占位）。
+  - **任务 A（加权路由 + 分布式三态熔断 + 首包前故障转移 + Prometheus `/metrics`）**：`core/router/{__init__,channel_selector,load_balancer,circuit_breaker,failover_executor}.py`、`storage/redis/lua/{cb_acquire,cb_record}.lua`、`core/observability/{__init__,metrics}.py`、`api/middlewares/{__init__,metrics}.py`、`api/ops.py`、`api/v1/chat.py`、`api/deps.py`、`main.py`、`core/proxy/stream_proxy.py`、`core/ratelimit/limiter.py`、`core/billing/quota_manager.py`（仅必要指标埋点）及对应单元/集成/E2E 测试。
+  - **任务 B（请求日志批写 Worker + 日志查询与按天/按模型聚合报表 + Reconciler 指标桥接 + README 完整文档）**：`workers/log_batch_writer.py`、`workers/__init__.py`、`workers/reconciler.py`、`storage/mysql/repositories/request_logs.py`、`api/admin/analytics.py`、`api/admin/schemas/analytics.py`、`README.md` 及对应单元/集成测试。任务 A 与任务 B 文件集合完全不相交（`∅`）。
+
 ---
 
 ## 7. 存储层设计
