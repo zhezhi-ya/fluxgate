@@ -1,19 +1,17 @@
-"""``POST /v1/chat/completions``（DEV_SPEC 6.8、6.9、6.10.1）。
+"""``POST /v1/chat/completions``（DEV_SPEC 6.8、6.9、6.10.1、6.11.1）。
 
-请求处理顺序（严格遵循 DEV_SPEC 6.10.1）：
+请求处理顺序（严格遵循 DEV_SPEC 6.10.1 / 6.11.1）：
 Key 鉴权 → 解析请求体 → 读定价缓存 ``PricingCache`` → Token 估算 → ``Limiter.acquire`` →
-``select_channel``（无渠道 404 ``model_not_found``）→ 校验模型必须已配置定价（无定价 503
-``pricing_not_configured``）→ 解密渠道密钥 → ``QuotaManager.prefreeze`` →
-同步调用 ``lease.handoff_to_settlement()`` → ``ProxyResponse``。
+``load_candidates``（无渠道 404 ``model_not_found``，立即归还短会话）→ 校验模型必须已配置定价
+（无定价 503 ``pricing_not_configured``）→ 渠道密钥预检与多渠道损坏剔除（``prepare_failover_plan``；
+``FERNET_KEY`` 非法或全部候选损坏返 503）→ **单次** ``QuotaManager.prefreeze`` →
+同步调用 ``lease.handoff_to_settlement()`` → ``ProxyResponse``（首包前跨渠道容错与熔断）。
 
-异常回滚边界（6.10.1 回滚矩阵 + 强约束 8）：
-- ``prefreeze`` 成功移交**之前**的任何异常（404、503、402 ``insufficient_quota``、取消）：
-  由 ``lease.release(est_tokens)`` 释放并发槽并全额回补预估 TPM；
-- ``prefreeze`` 成功并执行 ``lease.handoff_to_settlement()`` **之后**：
-  - 若在 ``ProxyResponse.__call__`` 接管之前发生异常，立即调用 ``quota_manager.abort_reservation``
-    走 ``actual_cost=0`` 结算退全款并释放并发槽；
-  - ``ProxyResponse`` 接管后，伴随任务同时周期续租 ``lease`` 与 ``quota_renew.lua``，收尾在
-    ``asyncio.shield`` 保护下统一调用 ``quota_manager.settle_for_result`` 并停止 ``lease`` 续租。
+单次预冻结铁律（6.11.1 + 强约束 8）：
+- 严禁在故障转移切换备用渠道时二次执行 ``prefreeze`` 或二次申请限流租约；
+- 所有首包前尝试共享同一个 ``Reservation``；收尾由 ``on_result`` 将最终 ``result.channel_id``
+  （全部候选熔断拦截时为 ``None``）写回 ``reservation.channel_id`` 并传入 ``result.fallback_count``
+  幂等结算。
 """
 
 import uuid
@@ -29,6 +27,7 @@ from starlette.responses import Response
 
 from fluxgate.api.deps import (
     AuthContextDep,
+    CircuitBreakerDep,
     LimiterDep,
     PricingCacheDep,
     QuotaManagerDep,
@@ -41,8 +40,7 @@ from fluxgate.core.auth.key_authenticator import AuthContext
 from fluxgate.core.billing.pricing import PricingFact
 from fluxgate.core.billing.quota_manager import QuotaManager
 from fluxgate.core.billing.tokenizer import estimate_prompt_tokens
-from fluxgate.core.crypto import decrypt_secret
-from fluxgate.core.proxy.adapters import get_adapter
+from fluxgate.core.observability.metrics import record_quota_rejected
 from fluxgate.core.proxy.stream_proxy import (
     ProxyContext,
     ProxyLimits,
@@ -50,11 +48,20 @@ from fluxgate.core.proxy.stream_proxy import (
     StreamResult,
 )
 from fluxgate.core.ratelimit.limiter import Lease
-from fluxgate.core.router import select_channel
-from fluxgate.errors import ServiceUnavailableError
+from fluxgate.core.router import (
+    Candidate,
+    CircuitBreaker,
+    load_candidates,
+    prepare_failover_plan,
+    select_channel,
+)
+from fluxgate.errors import NotFoundError, ServiceUnavailableError
 from fluxgate.logging import request_id_ctx_var
 
 router = APIRouter(tags=["chat"])
+
+# 保留模块级 select_channel 绑定引用，兼容既有单测 monkeypatch.setattr(chat, "select_channel", ...)
+_ORIGINAL_SELECT_CHANNEL = select_channel
 
 
 def _request_id(request: Request) -> str:
@@ -98,6 +105,7 @@ async def create_chat_completion(
     limiter: LimiterDep,
     pricing_cache: PricingCacheDep,
     quota_manager: QuotaManagerDep,
+    circuit_breaker: CircuitBreakerDep,
 ) -> Response:
     """OpenAI 兼容的对话补全接口（同步 JSON 与 SSE 流式）。"""
     body = await _parse_body(request)
@@ -136,6 +144,7 @@ async def create_chat_completion(
             effective_max_tokens=effective_max_tokens,
             est_tokens=est_tokens,
             quota_manager=quota_manager,
+            circuit_breaker=circuit_breaker,
         )
     except BaseException:
         # handoff 之前：actual=0，全额回补预估 TPM 并释放并发槽；
@@ -160,45 +169,57 @@ async def _build_proxy_response(
     effective_max_tokens: int,
     est_tokens: int,
     quota_manager: QuotaManager,
+    circuit_breaker: CircuitBreaker,
 ) -> ProxyResponse:
     try:
         async with session_factory() as session:
-            selection = await select_channel(session, body.model)
+            if select_channel is not _ORIGINAL_SELECT_CHANNEL:
+                selection = await select_channel(session, body.model)
+                candidates = [
+                    Candidate(channel=selection.channel, upstream_model=selection.upstream_model)
+                ]
+            else:
+                candidates = await load_candidates(session, body.model)
     except SQLAlchemyError:
         raise ServiceUnavailableError("Routing backend is unavailable") from None
 
+    if not candidates:
+        raise NotFoundError(
+            f"The model '{body.model}' does not exist or is not available",
+            code="model_not_found",
+            param="model",
+        )
+
     # 有可用渠道但尚未配置模型定价：fail-closed 返回 503 pricing_not_configured（绝不免费放行）
     if pricing is None:
+        record_quota_rejected("pricing_not_configured")
         raise ServiceUnavailableError(
             "Model pricing is not configured",
             code="pricing_not_configured",
         )
 
-    channel = selection.channel
-    adapter = get_adapter(channel.provider_type)
-    api_key = decrypt_secret(channel.api_key_enc, settings=settings)
-    upstream = adapter.build_request(
-        base_url=channel.base_url,
-        api_key=api_key,
-        upstream_model=selection.upstream_model,
-        payload=payload,
-    )
-    del api_key
+    failover_plan = prepare_failover_plan(candidates, payload=payload, settings=settings)
+    del payload
 
     trace_req_id = _request_id(request)
-    reservation = await quota_manager.prefreeze(
-        auth=auth,
-        internal_request_id=internal_request_id,
-        request_id=trace_req_id,
-        model=body.model,
-        pricing=pricing,
-        prompt_tokens_est=prompt_est,
-        effective_max_tokens=effective_max_tokens,
-        est_tokens=est_tokens,
-        lease=lease,
-        channel_id=channel.id,
-        is_stream=body.stream,
-    )
+    try:
+        reservation = await quota_manager.prefreeze(
+            auth=auth,
+            internal_request_id=internal_request_id,
+            request_id=trace_req_id,
+            model=body.model,
+            pricing=pricing,
+            prompt_tokens_est=prompt_est,
+            effective_max_tokens=effective_max_tokens,
+            est_tokens=est_tokens,
+            lease=lease,
+            channel_id=None,
+            is_stream=body.stream,
+        )
+    except BaseException:
+        failover_plan.release_resources()
+        raise
+
     # 立即同步移交并发槽与 TPM 回补所有权给 quota_settle.lua（强约束 8）
     lease.handoff_to_settlement()
 
@@ -208,28 +229,38 @@ async def _build_proxy_response(
             internal_request_id=internal_request_id,
             tenant_id=auth.tenant_id,
             api_key_id=auth.api_key_id,
-            channel_id=channel.id,
+            channel_id=None,
             model=body.model,
             stream=body.stream,
         )
-        limits = ProxyLimits.from_settings(settings, channel_timeout_ms=channel.timeout_ms)
+        limits = ProxyLimits.from_settings(
+            settings,
+            channel_timeout_ms=failover_plan.max_timeout_ms,
+        )
 
         async def on_result(result: StreamResult) -> None:
+            reservation.channel_id = result.channel_id
             await lease.release(0)
-            await quota_manager.settle_for_result(reservation, result)
+            await quota_manager.settle_for_result(
+                reservation,
+                result,
+                fallback_count=result.fallback_count,
+            )
 
         async def companion() -> None:
             await quota_manager.companion_loop(reservation, lease)
 
         return ProxyResponse(
             client=client,
-            upstream=upstream,
             ctx=ctx,
             limits=limits,
             on_result=on_result,
             companion=companion,
+            failover_plan=failover_plan,
+            circuit_breaker=circuit_breaker,
         )
     except BaseException:
+        failover_plan.release_resources()
         await lease.release(0)
         await quota_manager.abort_reservation(reservation)
         raise

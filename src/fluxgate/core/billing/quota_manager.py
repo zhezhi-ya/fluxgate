@@ -38,6 +38,7 @@ from fluxgate.core.auth.auth_cache import Singleflight
 from fluxgate.core.auth.key_authenticator import AuthContext
 from fluxgate.core.billing.pricing import PricingFact, calc_token_cost_micros
 from fluxgate.core.billing.tokenizer import FALLBACK_CHARS_PER_TOKEN, estimate_text_tokens
+from fluxgate.core.observability.metrics import record_quota_rejected
 from fluxgate.errors import (
     NotFoundError,
     PermissionDeniedError,
@@ -433,6 +434,7 @@ class QuotaManager:
             return reservation
         if code == 0:
             self.stats.prefreeze_insufficient += 1
+            record_quota_rejected("insufficient_quota")
             raise QuotaExceededError(
                 "Insufficient quota balance to cover the estimated maximum cost of this request",
                 code="insufficient_quota",

@@ -1,4 +1,4 @@
-"""FastAPI 请求级依赖注入：数据库会话与 Redis 客户端（对应 DEV_SPEC 第 5、6.6.1 章）。
+"""FastAPI 请求级依赖注入：数据库会话与 Redis 客户端（对应 DEV_SPEC 第 5、6.6.1、6.11 章）。
 
 事务边界约定（``get_db_session``）：
 1. 每个 HTTP 请求获取独立的 ``AsyncSession``（优先取自 ``app.state.mysql_sessionmaker``，
@@ -26,6 +26,7 @@ from fluxgate.core.auth.key_authenticator import AuthContext, KeyAuthenticator, 
 from fluxgate.core.billing.pricing import PricingCache
 from fluxgate.core.billing.quota_manager import QuotaManager
 from fluxgate.core.ratelimit.limiter import Limiter
+from fluxgate.core.router.circuit_breaker import CircuitBreaker
 from fluxgate.errors import ServiceUnavailableError
 from fluxgate.storage.mysql.session import get_sessionmaker
 from fluxgate.storage.redis.client import get_redis_client
@@ -111,11 +112,7 @@ async def get_auth_context(
 
 
 def get_limiter(request: Request) -> Limiter:
-    """返回进程级单例 ``Limiter``（``main.lifespan`` 创建并挂载于 ``app.state.limiter``）。
-
-    未启动 lifespan（如部分单测直接使用 ``ASGITransport``）时惰性创建一次并缓存到 ``app.state``；
-    若 ``app.state.redis`` 已挂载（含单测桩 ``RedisScriptClient``）则优先复用。
-    """
+    """返回进程级单例 ``Limiter``（``main.lifespan`` 创建并挂载于 ``app.state.limiter``）。"""
     state = request.app.state
     limiter: object = getattr(state, "limiter", None)
     if not isinstance(limiter, Limiter):
@@ -154,10 +151,27 @@ def get_quota_manager(
     return quota_manager
 
 
+def get_circuit_breaker(request: Request) -> CircuitBreaker:
+    """返回进程级单例 ``CircuitBreaker``（挂载于 ``app.state.circuit_breaker``）。"""
+    state = request.app.state
+    cb: object = getattr(state, "circuit_breaker", None)
+    if not isinstance(cb, CircuitBreaker):
+        redis_obj: Any = getattr(state, "redis", None)
+        if redis_obj is None:
+            try:
+                redis_obj = get_redis_client()
+            except RuntimeError:
+                redis_obj = None
+        cb = CircuitBreaker(redis_obj, get_settings())
+        state.circuit_breaker = cb
+    return cb
+
+
 SessionFactoryDep = Annotated[async_sessionmaker[AsyncSession], Depends(get_session_factory)]
 LimiterDep = Annotated[Limiter, Depends(get_limiter)]
 PricingCacheDep = Annotated[PricingCache, Depends(get_pricing_cache)]
 QuotaManagerDep = Annotated[QuotaManager, Depends(get_quota_manager)]
+CircuitBreakerDep = Annotated[CircuitBreaker, Depends(get_circuit_breaker)]
 UpstreamClientDep = Annotated[httpx.AsyncClient, Depends(get_upstream_client)]
 AuthContextDep = Annotated[AuthContext, Depends(get_auth_context)]
 
@@ -171,6 +185,7 @@ CursorQuery = Annotated[
 __all__ = [
     "MAX_BIGINT",
     "AuthContextDep",
+    "CircuitBreakerDep",
     "CursorQuery",
     "DbSessionDep",
     "LimiterDep",
@@ -181,6 +196,7 @@ __all__ = [
     "SessionFactoryDep",
     "UpstreamClientDep",
     "get_auth_context",
+    "get_circuit_breaker",
     "get_db_session",
     "get_key_authenticator",
     "get_limiter",
