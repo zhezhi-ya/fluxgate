@@ -76,6 +76,7 @@ module = [
     "mock_upstream.*",
     "benchmarks",
     "benchmarks.*",
+    "demo_rag_mcp",
     "explain_audit",
     "run_benchmark",
     "seed_demo",

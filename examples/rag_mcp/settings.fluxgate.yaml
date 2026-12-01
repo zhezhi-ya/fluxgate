@@ -1,0 +1,95 @@
+# ==============================================================================
+# MODULAR-RAG-MCP-SERVER × FluxGate 零侵入上下游对接配置模板 (M7)
+# ==============================================================================
+# 用途：
+#   无需修改 MODULAR-RAG-MCP-SERVER 任何业务源码，只需在启动或调用
+#   `load_settings(yaml_path)` 时指向本配置副本，即可将下游 RAG 系统的：
+#     1. 对话生成 (LLMFactory -> OpenAILLM)
+#     2. 多模态图片理解 (VisionLLM -> OpenAIVisionLLM, B9+)
+#     3. 知识入库分块并发润色 (ChunkRefiner, C5: ThreadPoolExecutor)
+#     4. 知识入库结构化元数据抽取 (MetadataEnricher, C6: Title/Summary/Tags)
+#     5. 检索候选段落相关性重排 (LLMReranker, B7.7: JSON array scoring)
+#   统一托管至 FluxGate 网关数据面 (`/v1/chat/completions`)，获得多级缓存鉴权、
+#   RPM/TPM/并发三维原子限流、零透支预冻结微元计费与首包前跨渠道无感故障转移保护。
+#
+# 安全约定：
+#   - 请勿在本模板或版本库中提交真实 API Key；将 `fg-replace-with-fluxgate-issued-api-key`
+#     替换为由 FluxGate 管理端 `POST /admin/tenants/{id}/api-keys` 签发的 `fg-...` 密钥。
+#   - 自动化联调脚本 `scripts/demo_rag_mcp.py` 会在 `tempfile.TemporaryDirectory()` 内
+#     动态渲染运行时 YAML 并将 `persist_directory` / `trace_file` 重定向至临时目录，
+#     保证对下游仓库目录树 100% 零写入。
+# ==============================================================================
+
+llm:
+  # 复用 MODULAR-RAG-MCP-SERVER 内置的兼容 OpenAI 协议实现 (`src.libs.llm.openai_llm.OpenAILLM`)
+  provider: "openai"
+  # 填写在 FluxGate 控制面配置好定价与渠道映射的逻辑模型名 (logical_model)
+  model: "gpt-4o-mini"
+  temperature: 0.0
+  max_tokens: 1024
+  # 由 FluxGate 签发的租户级 API Key 占位符（网关内仅存 SHA-256 哈希，上游真实密钥由网关 Fernet 解密代填）
+  api_key: "fg-replace-with-fluxgate-issued-api-key"
+  # 指向本地或内网部署的 FluxGate 数据面根路径（OpenAILLM 会自动拼接 `/chat/completions`）
+  # 若本地默认端口启动则为 `http://127.0.0.1:8000/v1`；隔离联调端口示例为 `http://127.0.0.1:18000/v1`
+  base_url: "http://127.0.0.1:18000/v1"
+
+vision_llm:
+  # 多模态图文描述（ImageCaptioner）同样可通过 OpenAI 兼容协议接入 FluxGate 视觉模型路由
+  enabled: true
+  provider: "openai"
+  model: "gpt-4o-mini"
+  max_image_size: 2048
+  api_key: "fg-replace-with-fluxgate-issued-api-key"
+  base_url: "http://127.0.0.1:18000/v1"
+
+embedding:
+  # FluxGate v1 专注 Chat Completions 流式/非流式代理与计费治理；
+  # Embedding 保持对接独立的向量模型服务（如 OpenAI / Ollama 本地 bge-m3）
+  provider: "openai"
+  model: "text-embedding-3-small"
+  dimensions: 1536
+  api_key: "replace-with-embedding-provider-api-key"
+  base_url: "https://api.openai.com/v1"
+
+vector_store:
+  provider: "chroma"
+  persist_directory: "data/db/chroma"
+  collection_name: "knowledge_hub"
+
+retrieval:
+  dense_top_k: 20
+  sparse_top_k: 20
+  fusion_top_k: 10
+  rrf_k: 60
+
+rerank:
+  # 启用基于 LLM 的重排序器 (`LLMReranker`, B7.7)，底层自动复用上方 `llm` 配置经 FluxGate 路由容灾
+  enabled: true
+  provider: "llm"
+  model: "gpt-4o-mini"
+  top_k: 5
+
+ingestion:
+  chunk_size: 1000
+  chunk_overlap: 200
+  splitter: "recursive"
+  batch_size: 100
+  # C5: 开启多线程并发 LLM 分块润色（遇网关 402 配额拦截或上游异常时自动优雅回退至 `refined_by: "rule"`）
+  chunk_refiner:
+    use_llm: true
+  # C6: 开启多线程并发 LLM 结构化元数据抽取（自动解析 `Title` / `Summary` / `Tags`）
+  metadata_enricher:
+    use_llm: true
+
+evaluation:
+  enabled: false
+  provider: "custom"
+  metrics:
+    - "hit_rate"
+    - "mrr"
+
+observability:
+  log_level: "INFO"
+  trace_enabled: true
+  trace_file: "logs/traces.jsonl"
+  structured_logging: true

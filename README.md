@@ -3,7 +3,7 @@
 **FluxGate** 是基于 Python 3.12（`FastAPI` + `MySQL 8.0` + `Redis 7`）构建的**高并发大模型统一 API 网关与流式计费调度系统**。
 
 > **核心文档导航**：
-> [开发规格说明书 (DEV_SPEC.md)](./DEV_SPEC.md) · [系统架构设计 (docs/ARCHITECTURE.md)](./docs/ARCHITECTURE.md) · [压测与 SQL 调优实测报告 (docs/BENCHMARK_REPORT.md)](./docs/BENCHMARK_REPORT.md)
+> [开发规格说明书 (DEV_SPEC.md)](./DEV_SPEC.md) · [系统架构设计 (docs/ARCHITECTURE.md)](./docs/ARCHITECTURE.md) · [压测与 SQL 调优实测报告 (docs/BENCHMARK_REPORT.md)](./docs/BENCHMARK_REPORT.md) · [M7 上下游 RAG-MCP 闭环联调 (docs/M7_RAG_MCP_INTEGRATION.md)](./docs/M7_RAG_MCP_INTEGRATION.md)
 
 ## 核心特性矩阵
 
@@ -16,6 +16,7 @@
 | **加权路由与分布式三态熔断** | 按 `priority` 分组与组内无放回加权随机选路；`cb_acquire.lua` / `cb_record.lua` 维护跨实例 `CLOSED / OPEN / HALF_OPEN` 单探测锁与单调 `epoch` 隔离；首包前共享同一 `Reservation` 无感跨渠道故障转移 | [ARCHITECTURE.md §3.4](./docs/ARCHITECTURE.md) |
 | **双轨异步落库与对账兜底** | 账务可靠流 `stream:billing_ledger`（排他锁同序扣款 + `uk_request_id` 幂等 + `XAUTOCLAIM` + 精确 `XTRIM MINID`）与日志流 `stream:request_logs`（200 条/1s 多值 `Bulk Insert`）物理隔离；单实例 `Reconciler` 回收僵尸预占并执行四元组指纹乐观 CAS 对账 | [ARCHITECTURE.md §3.5](./docs/ARCHITECTURE.md) |
 | **慢 SQL 索引与全链路实测** | MySQL 8.0 原生降序复合索引消除海量流水回表与 `Using filesort`（充值水位点查实测加速 **`4,114.20x`**）；内置确定性故障注入 `mock_upstream`、控制面造数 `seed_demo.py` 与 Locust 全链路实测套件 | [BENCHMARK_REPORT.md](./docs/BENCHMARK_REPORT.md) |
+| **零侵入上下游 RAG-MCP 闭环** | 无需改动下游 `MODULAR-RAG-MCP-SERVER` 源码，仅凭外部 YAML 即可将其对话、C5 并发分块润色、C6 元数据抽取与 B7.7 LLM 重排全量托管给 FluxGate，完成首包前无感容灾、`402` 优雅回退规则清理与第 1.3 节账实核验闭环 | [M7_RAG_MCP_INTEGRATION.md](./docs/M7_RAG_MCP_INTEGRATION.md) |
 
 ---
 
@@ -460,6 +461,23 @@ python scripts/run_benchmark.py --output benchmarks/results/latest_benchmark.jso
 | **无感故障转移与熔断自愈** | 主渠道注入 `100% HTTP 500`（阈值 `5`、冷却 `3s`）及恢复后 `20` 并发冲击 `HALF_OPEN` | 故障期 `25/25` 与恢复期 `20/20` **客户端成功率 `100.0%`**；前 `5` 笔首包前切备（`fallback_count=1`）触发 `OPEN` 后主渠道零流量（后 `20` 笔 `fallback_count=0`）；冷却到期 `20` 并发下**严格仅放行 `1` 个探测请求**恢复 `CLOSED` |
 | **慢 SQL 复合索引调优** | `60,001` 行 `quota_ledgers` + `60,050` 行 `request_logs`（`0002` vs `0003` `EXPLAIN ANALYZE`） | Q1 充值水位点查 `28.1000ms → 0.0068ms`（**`4,114.20x`**，覆盖索引 `rows=1`）；Q2 按类型账单分页 `14.1000ms → 0.0102ms`（**`1,382.35x`**）；Q3 低频租户日志分页 `0.0608ms → 0.0335ms`（**`1.81x`**，消除 `Using filesort`）；Q4 跨租户聚合 `12.3000ms → 3.7100ms`（**`3.32x`**，扫描行降 `93.33%`） |
 
+### 10. 与下游 `MODULAR-RAG-MCP-SERVER` 零侵入 YAML 闭环联调（M7）
+
+项目内置面向下游可插拔 RAG 系统 `MODULAR-RAG-MCP-SERVER` 的标准脱敏配置模板 [`examples/rag_mcp/settings.fluxgate.yaml`](./examples/rag_mcp/settings.fluxgate.yaml) 与一键闭环演示运行器 [`scripts/demo_rag_mcp.py`](./scripts/demo_rag_mcp.py)（详见 [M7 上下游 RAG-MCP 闭环联调指南 (docs/M7_RAG_MCP_INTEGRATION.md)](./docs/M7_RAG_MCP_INTEGRATION.md)）：
+
+- **100% 零代码侵入与只读安全隔离**：仅通过外部 YAML 将 `llm.provider: "openai"`、`llm.base_url: "http://127.0.0.1:18000/v1"`、`llm.api_key: "fg-..."` 与 `rerank.provider: "llm"` 指向 FluxGate；`demo_rag_mcp.py` 全程在 `tempfile.TemporaryDirectory()` 内生成运行时 YAML、重定向 `observability.trace_file` 与 `vector_store.persist_directory` 并启用 `-B` 零字节码调用，确保对下游仓库目录树零新建、零修改。
+- **四大上下游协同验证场景**（本地自动探测真实 `RAG_MCP` 环境执行 `real_modular_rag_mcp`，CI 无下游仓库时自动切换协议等价的 `standalone_yaml_client`）：
+  1. **YAML 零代码对话接入**：`load_settings(runtime_yaml)` → `LLMFactory.create(settings).chat(...)` 返回补全内容与精确 `usage`；
+  2. **知识摄取并发链路（C5 + C6）**：`ChunkRefiner`（`ThreadPoolExecutor` 多线程并发润色）与 `MetadataEnricher`（结构化 `Title` / `Summary` / `Tags` 抽取）经 FluxGate 完成并发调用与预冻结结算；
+  3. **查询重排容灾（B7.7 × M5 故障转移）**：主渠道注入 `HTTP 500` 期间运行 `LLMReranker.rerank(...)`，FluxGate 在首包前共享同一 `Reservation` 无感切换备用渠道返回合法 JSON 评分数组，使下游重排零报错成功且准确记录 `fallback_count >= 1`；
+  4. **紧配额 `402` 零透支拦截 × 下游优雅降级 + 第 1.3 节账实核验**：仅充值 `1` 微元的受限租户触发 FluxGate `402 insufficient_quota`（上游零泄漏），`ChunkRefiner` 自动捕获 `OpenAILLMError` 优雅回退至规则清理（`refined_by == "rule"`），最后排空后台 Worker 并联合 `/admin/tenants/{id}/ledgers`、`/request-logs`、`/analytics/usage`、`/metrics` 与 `Reconciler` 100% 验证账实零偏差。
+
+```powershell
+# 在已启动空的 MySQL 8.0 + Redis 7 并执行 alembic upgrade head 的环境下：
+$env:PYTHONPATH = "$PWD\src;$PWD"
+python scripts/demo_rag_mcp.py --output benchmarks/results/m7_rag_mcp_demo.json
+```
+
 ---
 
 ## 代码检查与测试
@@ -492,3 +510,4 @@ python -m pytest -m "integration or e2e"
 - [开发规格说明书 (DEV_SPEC.md)](./DEV_SPEC.md)
 - [系统架构全景设计文档 (docs/ARCHITECTURE.md)](./docs/ARCHITECTURE.md)
 - [全链路性能实测与慢 SQL 调优报告 (docs/BENCHMARK_REPORT.md)](./docs/BENCHMARK_REPORT.md)
+- [M7 与 MODULAR-RAG-MCP-SERVER 零侵入闭环联调指南 (docs/M7_RAG_MCP_INTEGRATION.md)](./docs/M7_RAG_MCP_INTEGRATION.md)
