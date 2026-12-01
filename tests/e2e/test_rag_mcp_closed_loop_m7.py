@@ -133,6 +133,7 @@ def _assert_m7_report_contract(report: dict[str, Any], *, expected_mode: str) ->
 
     audit = s4["accounting_and_reconciler_audit"]
     assert audit["all_invariants_passed"] is True
+    assert audit["reconciler"]["reservations_reclaimed"] == 0
     assert audit["reconciler"]["drift_detected_count"] == 0
     assert audit["reconciler"]["max_abs_drift_micros"] == 0
     assert audit["invariant_audit"]["passed"] is True

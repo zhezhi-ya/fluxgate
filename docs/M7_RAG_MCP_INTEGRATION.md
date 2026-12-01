@@ -160,14 +160,17 @@ sequenceDiagram
 
 ## 4. 一键可复现命令与产物契约
 
-### 4.1 在隔离 Docker 容器（`fluxgate_m7`）中一键运行完整双项目实测
+### 4.1 在隔离 Docker 容器（`fluxgate_m7_live`）中一键运行完整双项目实测
 
-> **隔离与安全门禁说明**：
-> - 使用独立 Compose 项目名 `fluxgate_m7` 与独立宿主机端口（MySQL `23396`、Redis `26469`），与本机其他容器完全隔离。
-> - `scripts/demo_rag_mcp.py` 复用了 `ensure_empty_or_clean_storage` 非空存储保护门禁；在全新隔离容器上无需 `--force-clean` 即可直接运行。
-> - 本机存在 `H:\Project\MODULAR-RAG-MCP-SERVER-main` 时自动优先探测 `H:\Anaconda\envs\RAG_MCP\python.exe` 以 `driver_mode="real_modular_rag_mcp"` 运行；在未检出下游仓库的 CI 环境中自动切换 `driver_mode="standalone_yaml_client"`。
+> **隔离、解释器与安全门禁说明**：
+> - 使用独立 Compose 项目名 `fluxgate_m7_live` 与独立宿主机端口（MySQL `23396`、Redis `26469`），与本机其他容器完全隔离，并在 `finally` 中自动执行 `down -v` 彻底清理。
+> - 下方代码块统一使用可移植的 `python` 命令：本机实测环境下激活 `conda activate fluxgate` 后，`python` 对应 Anaconda `fluxgate` 环境（`Python 3.12.16`），脚本会自动只读探测 `RAG_MCP` 环境（`Python 3.10.20`）以 `-B` 零字节码方式驱动下游真实组件（与 [`README.md`](../README.md) 及 [`docs/BENCHMARK_REPORT.md`](./BENCHMARK_REPORT.md) 规范一致）。
+> - `scripts/demo_rag_mcp.py` 复用了 `ensure_empty_or_clean_storage` 非空存储保护门禁；在全新隔离容器上无需 `--force-clean` 即可直接运行（若在同一容器内先跑完 E2E 再采集正式快照，可显式附加 `--force-clean`）。
+> - 本机默认自动探测候选目录（如 `H:\Project\MODULAR-RAG-MCP-SERVER-main` 及同级 `../MODULAR-RAG-MCP-SERVER-main`）与默认 Conda `RAG_MCP` 解释器，命中时以 `driver_mode="real_modular_rag_mcp"` 运行；也可通过 `--rag-repo` / `RAG_MCP_REPO_PATH` 与 `--rag-python` / `RAG_MCP_PYTHON` 覆盖；在未检出下游仓库的 CI 环境中自动切换 `driver_mode="standalone_yaml_client"`。
 
 ```powershell
+conda activate fluxgate
+
 # 1. 启动独立隔离的 MySQL 8.0 (23396) 与 Redis 7 (26469) 容器并确保退出时清理
 $env:MYSQL_HOST_PORT = "23396"
 $env:REDIS_HOST_PORT = "26469"
@@ -176,41 +179,74 @@ $env:REDIS_URL = "redis://127.0.0.1:26469/0"
 $env:PYTHONPATH = "$PWD\src;$PWD"
 
 try {
-    docker compose -p fluxgate_m7 up -d --wait mysql redis
+    docker compose -p fluxgate_m7_live up -d --wait mysql redis
 
     # 2. 执行 Alembic 数据库迁移至最新 head
-    H:\Anaconda\envs\fluxgate\python.exe -m alembic upgrade head
+    python -m alembic upgrade head
 
-    # 3. 运行 M7 上下游四大闭环联调脚本并生成脱敏实测 JSON
-    H:\Anaconda\envs\fluxgate\python.exe scripts/demo_rag_mcp.py `
+    # 3. 运行端到端测试（校验非空门禁 + 双模式闭环 + 下游仓库文件修改时间零变动 + 存储清零）
+    python -m pytest -q tests/e2e/test_rag_mcp_closed_loop_m7.py
+
+    # 4. 运行 M7 上下游四大闭环联调脚本并生成脱敏实测 JSON
+    python scripts/demo_rag_mcp.py --force-clean `
       --output benchmarks/results/m7_rag_mcp_demo.json
-
-    # 4. 运行端到端测试（校验双模式闭环 + 下游仓库文件修改时间零变动 + 存储清零）
-    H:\Anaconda\envs\fluxgate\python.exe -m pytest -q tests/e2e/test_rag_mcp_closed_loop_m7.py
 }
 finally {
-    docker compose -p fluxgate_m7 down -v
+    docker compose -p fluxgate_m7_live down -v
 }
 ```
 
-无需启动 Docker 即可直接运行纯逻辑单元测试（含真实只读 `load_settings` 模板校验与 402 回退单测）：
+无需启动 Docker 即可直接运行纯逻辑单元测试（含真实只读 `load_settings` 模板校验、路径/凭证脱敏单测与 402 回退单测）：
 
 ```powershell
-Remove-Item Env:MYSQL_DSN -ErrorAction SilentlyContinue
-Remove-Item Env:REDIS_URL -ErrorAction SilentlyContinue
+conda activate fluxgate
+Remove-Item Env:MYSQL_DSN, Env:REDIS_URL -ErrorAction SilentlyContinue
 $env:PYTHONPATH = "$PWD\src;$PWD"
-H:\Anaconda\envs\fluxgate\python.exe -m pytest -q tests/unit/test_demo_rag_mcp_m7.py
+python -m pytest -q tests/unit/test_demo_rag_mcp_m7.py
 ```
 
 ### 4.2 脱敏实测报告 JSON 结构说明（`benchmarks/results/m7_rag_mcp_demo.json`）
 
-运行成功后产出的 JSON 报告严格对所有临时签发的 `fg-...` 密钥、管理员 Token 与渠道密钥做前缀脱敏（仅保留 `key_prefix` 如 `fg-AbCdE****`），核心顶层结构如下：
+运行成功后产出的 JSON 报告经 `sanitize_report_payload` 严格对所有临时签发的 `fg-...` 密钥（仅保留 `key_prefix` 如 `fg-Ss-FI****`）、管理员 Token、Fernet 密钥、上游 `sk-...` 密钥及本机绝对路径做递归脱敏清洗，核心顶层结构如下：
 
 - `driver_mode`：`"real_modular_rag_mcp"`（本地真双项目联调）或 `"standalone_yaml_client"`（CI 无下游仓库协议等价回退）。
 - `environment`：宿主机平台、FluxGate Python 3.12 版本、下游 `RAG_MCP` Python 3.10 版本、MySQL / Redis 版本与拓扑描述。
 - `tenants`：`main_tenant`（初始 `100,000,000` 微元）与 `tight_quota_tenant`（初始 `1` 微元）的 `tenant_id`、`key_id` 与脱敏 `key_prefix`。
 - `scenarios`：四大场景各自的耗时、LLM 润色/抽取/重排结果、故障转移命中计数、402 降级规则清理结果、隔离临时 `traces.jsonl` 行数，以及控制面 API（`/ledgers`、`/request-logs`、`/analytics/usage`、`/metrics`）与 `Reconciler` 的全量核验明细。
-- `summary`：`all_passed: true`、`total_gateway_llm_calls_succeeded: 7`、`total_gateway_402_interceptions: 3`、`section_1_3_max_discrepancy_micros: 0`。
+- `summary`：`all_passed: true`、`total_gateway_llm_calls_succeeded: 7`、`total_gateway_402_interceptions: 3`、`section_1_3_max_discrepancy_micros: 0` 与总耗时 `total_elapsed_seconds`。
+
+### 4.3 本机真实双项目闭环实测结果摘要
+
+> **权威实测产物来源**：以下全部环境版本、场景耗时、Token 用量、微元扣费、租户余额与对账数据 100% 取自本机隔离容器（`fluxgate_m7_live`）实测生成的 [`benchmarks/results/m7_rag_mcp_demo.json`](../benchmarks/results/m7_rag_mcp_demo.json)（`run_id`: `caa3a344-be4c-4a4e-bb9a-282bd49240f5`，生成于 `2026-12-01T07:08:00.871906+00:00`，`driver_mode`: `"real_modular_rag_mcp"`，端到端全流程总耗时 `14.336s`）。实测前后对下游 `MODULAR-RAG-MCP-SERVER` 全目录树（`174` 个目录、`677` 个文件、总计 `25,212,916` 字节）做只读 `stat` 指纹比对，确认 **0 文件新增 / 修改 / 删除**。
+
+#### 1) 实测运行环境与双项目解释器矩阵
+
+| 环境维度 | 实测值（对应 `m7_rag_mcp_demo.json` `environment`） |
+| :--- | :--- |
+| **宿主机操作系统** | `Windows`（`Windows-11-10.0.26300-SP0`） |
+| **上游网关运行时（FluxGate）** | `Python 3.12.16`（`uvicorn` 单进程网关 + `fluxgate.workers` 三合一后台进程 + 主/备双 `mock_upstream`） |
+| **下游应用运行时（RAG-MCP）** | `Python 3.10.20`（只读 `-B` 驱动真实 `MODULAR-RAG-MCP-SERVER-main` 组件，`rag_repo_detected=true`） |
+| **持久化与热路径存储** | `MySQL 8.0.46` + `Redis 7.4.12`（独立隔离容器 `fluxgate_m7_live`） |
+
+#### 2) 四大上下游闭环场景实测指标明细
+
+| 场景 | 真实受测模块 | 耗时 (`elapsed_ms`) | 核心实测结果与网关协同证据 | 状态 |
+| :--- | :--- | :--- | :--- | :--- |
+| **场景 1：YAML 零代码对话接入** | `load_settings` + `LLMFactory` (`OpenAILLM`) | `2,584.64ms` | `provider="openai"`，返回上游模型 `"mock-gpt-4o-mini"` 与完整预期文本；单次精确计量 `prompt_tokens=11`、`completion_tokens=14`、`total_tokens=25` | `passed=true` |
+| **场景 2：知识摄取并发链路 (C5 + C6)** | `ChunkRefiner` (`max_workers=3`) + `MetadataEnricher` (`max_workers=2`) | `4,130.6ms` | C5 输入 `3` 块全部 `refined_by="llm"`（`llm_enhanced_count=3`、`fallback_count=0`、`parallel=true`）；C6 输入 `2` 块全部 `enriched_by="llm"`（`llm_enhanced_count=2`、`fallback_count=0`），准确提取标题 `"FluxGate Zero-Overdraft Streaming Billing"` 与 `5` 个结构化标签 | `passed=true` |
+| **场景 3：查询重排主渠道 500 切备容灾 (B7.7)** | `LLMReranker.rerank` (`3` 候选段落) | `1,954.35ms` | 主渠道注入 `100% HTTP 500` 下触发 `primary_fault_attempts=1`，网关首包前无感切至备渠道 `backup_served_requests=1`（请求日志 `fallback_request_count=1`、`/metrics` `fluxgate_router_failover_total=1.0`）；重排输出 `["p2", "p3", "p1"]`，高相关段落 `p2` 居首（`top_rerank_score=3.0`） | `passed=true` |
+| **场景 4：紧配额 `402` 零透支拦截 × 优雅降级与对账** | `OpenAILLM` 直连探针 + `ChunkRefiner` + `Reconciler` | `2,618.6ms` | 直连探针捕获 `OpenAILLMError`（`HTTP 402`），随后 `ChunkRefiner` `2` 个噪声分块并发触发 `402`（全场景累计网关 `402` 拦截 `total_gateway_402_interceptions=3`、`/metrics` `fluxgate_quota_rejected_insufficient_quota=3.0`、上游泄漏 `upstream_requests_leaked_on_402=0`），`2` 个分块 100% 优雅回退 `refined_by="rule"`（`refined_by_rule_count=2`、`fallback_count=2`，剥离 HTML/页脚）；临时隔离追踪日志分别落盘 `main_tenant_traces=4` 行、`tight_tenant_traces=1` 行 | `passed=true` |
+
+#### 3) 双租户账本、审计日志与 `Reconciler` 第 1.3 节资金不变式核验
+
+| 租户角色 | `tenant_id` / `key_prefix` | 期初余额 (微元) | 累计 Token (`prompt` / `completion`) | 成功请求 / `CONSUME` 流水 / 请求日志条数 | 累计微元扣费 (MySQL 扣减 / 流水和 / 日志和 / 报表和) | 期末 MySQL 余额 (微元) | 期末 Redis 热余额 (微元) | 账实偏差 (`discrepancy_micros`) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **主租户 (`main_tenant`)** | `6` / `fg-Ss-FI****` | `100,000,000` | `1,121` / `183` | `7` / `7` / `7`（含切备 `fallback_requests=1`） | `281` / `281` / `281` / `281` | `99,999,719` | `99,999,719` | **`0`** |
+| **紧配额租户 (`tight_quota_tenant`)** | `7` / `fg-P8V0b****` | `1` | `0` / `0` | `0` / `0` / `0`（`3` 次 `402` 入口拦截） | `0` / `0` / `0` / `0` | `1` | `1` | **`0`** |
+
+- **`Reconciler` 与双 Stream 最终一致性核验**：
+  - `Reconciler.run_once()` 成功获取分布式锁（`lock_acquired=true`），巡检活跃租户 `tenants_checked=2`：僵尸预占回收数 **`reservations_reclaimed=0`**（`reclaimed=0`，`/metrics` `fluxgate_reconciler_reclaimed_total=0.0`），账实漂移发现数 **`drift_detected_count=0`**（`drift=0`，`tenants_repaired=0`，`max_abs_drift_micros=0`，`/metrics` `fluxgate_reconciler_drift_detected_total=0.0`、`fluxgate_reconciler_last_max_drift_micros=0.0`）。
+  - 双 Redis Stream 异步消费完成：`stream:billing_ledger` 与 `stream:request_logs` 累计写入各 `7.0` 条、死信流 `billing_dlq=0.0`、两个消费者组未确认 `XPENDING` 均为 `0.0`；全局采样最低热余额 `min_sampled_redis_balance_micros=1`（负值采样次数 `negative_sample_count=0`），第 `1.3` 节核心资金不变式最大偏差 **`section_1_3_max_discrepancy_micros=0`**（`all_passed=true`）。
 
 ---
 

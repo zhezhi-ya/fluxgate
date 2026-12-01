@@ -471,6 +471,7 @@ python scripts/run_benchmark.py --output benchmarks/results/latest_benchmark.jso
   2. **知识摄取并发链路（C5 + C6）**：`ChunkRefiner`（`ThreadPoolExecutor` 多线程并发润色）与 `MetadataEnricher`（结构化 `Title` / `Summary` / `Tags` 抽取）经 FluxGate 完成并发调用与预冻结结算；
   3. **查询重排容灾（B7.7 × M5 故障转移）**：主渠道注入 `HTTP 500` 期间运行 `LLMReranker.rerank(...)`，FluxGate 在首包前共享同一 `Reservation` 无感切换备用渠道返回合法 JSON 评分数组，使下游重排零报错成功且准确记录 `fallback_count >= 1`；
   4. **紧配额 `402` 零透支拦截 × 下游优雅降级 + 第 1.3 节账实核验**：仅充值 `1` 微元的受限租户触发 FluxGate `402 insufficient_quota`（上游零泄漏），`ChunkRefiner` 自动捕获 `OpenAILLMError` 优雅回退至规则清理（`refined_by == "rule"`），最后排空后台 Worker 并联合 `/admin/tenants/{id}/ledgers`、`/request-logs`、`/analytics/usage`、`/metrics` 与 `Reconciler` 100% 验证账实零偏差。
+- **本机真实双项目闭环实测结论**（详见 [`benchmarks/results/m7_rag_mcp_demo.json`](./benchmarks/results/m7_rag_mcp_demo.json)）：在 `FluxGate Python 3.12.16` × `RAG_MCP Python 3.10.20` + `MySQL 8.0.46` + `Redis 7.4.12` 真实闭环（`driver_mode="real_modular_rag_mcp"`，总耗时 `14.336s`）下，主租户 `7` 笔 LLM 调用（含 `LLMReranker` 主渠道 `500` 首包前无感切备 `1` 笔）精准扣费 `281` 微元（期末 `MySQL == Redis == 99,999,719` 微元），紧配额租户 `3` 次 `402` 零泄漏拦截并 100% 回退 `refined_by="rule"`（期末余额保持 `1` 微元），`Reconciler` 核验 `reclaimed=0`、`drift=0`、第 `1.3` 节资金不变式最大偏差 **`0` 微元**，且下游仓库 `677` 个文件零变动。
 
 ```powershell
 # 在已启动空的 MySQL 8.0 + Redis 7 并执行 alembic upgrade head 的环境下：

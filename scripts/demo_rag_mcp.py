@@ -228,6 +228,25 @@ _NOISY_CHUNKS_S4: Final[list[dict[str, Any]]] = [
 # ============================================================================
 
 
+_CONDA_PYTHON_RE: Final[re.Pattern[str]] = re.compile(
+    r"[A-Za-z]:[\\/][^\s\"'<>|]*?Anaconda[^\s\"'<>|]*?[\\/]envs[\\/]"
+    r"(?P<env>[A-Za-z0-9_.-]+)[\\/]python(?:\.exe)?",
+    re.IGNORECASE,
+)
+_WIN_USER_HOME_RE: Final[re.Pattern[str]] = re.compile(
+    r"[A-Za-z]:[\\/]Users[\\/][^\\/\s\"'<>|]+",
+    re.IGNORECASE,
+)
+_POSIX_USER_HOME_RE: Final[re.Pattern[str]] = re.compile(
+    r"/(?:Users|home)/[^/\s\"'<>|]+",
+)
+_RAW_SK_RE: Final[re.Pattern[str]] = re.compile(r"\bsk-[A-Za-z0-9_-]{4,}\b")
+_RAW_LONG_FG_RE: Final[re.Pattern[str]] = re.compile(r"\bfg-[A-Za-z0-9_-]{9,}\b(?!\*)")
+_PLACEHOLDER_BACKSLASH_RE: Final[re.Pattern[str]] = re.compile(
+    r"(<(?:temp_dir|MODULAR-RAG-MCP-SERVER|fluxgate_repo|user_home)>)(?:[\\/][^\s\"'<>|]+)+"
+)
+
+
 def mask_fluxgate_key(raw_key: str) -> str:
     """对 ``fg-...`` 或任意凭证仅保留至多前 8 位 ``key_prefix``（如 ``fg-abcd1****``）。"""
     cleaned = raw_key.strip()
@@ -252,6 +271,55 @@ def redact_secrets(value: Any, replacements: Mapping[str, str]) -> Any:
     if isinstance(value, tuple):
         return [redact_secrets(item, replacements) for item in value]
     return value
+
+
+def sanitize_report_payload(
+    value: Any,
+    *,
+    secret_replacements: Mapping[str, str] | None = None,
+    path_replacements: Sequence[tuple[Path, str]] | None = None,
+) -> Any:
+    """递归脱敏报告中的敏感凭证与本机绝对路径，确保输出 JSON 100% 可移植且零隐私泄漏。"""
+    expanded_paths: list[tuple[str, str]] = []
+    if path_replacements:
+        seen_variants: set[str] = set()
+        for raw_path, placeholder in path_replacements:
+            candidates = [str(raw_path), raw_path.as_posix()]
+            with contextlib.suppress(OSError):
+                resolved = raw_path.resolve()
+                candidates.extend([str(resolved), resolved.as_posix()])
+            for variant in candidates:
+                trimmed = variant.rstrip("\\/")
+                if len(trimmed) >= 3 and trimmed not in seen_variants:
+                    seen_variants.add(trimmed)
+                    expanded_paths.append((trimmed, placeholder))
+        expanded_paths.sort(key=lambda item: len(item[0]), reverse=True)
+
+    secrets_map = secret_replacements or {}
+
+    def _clean(node: Any) -> Any:
+        if isinstance(node, str):
+            out = node
+            for raw_secret, masked in secrets_map.items():
+                if raw_secret and raw_secret in out:
+                    out = out.replace(raw_secret, masked)
+            for raw_dir, placeholder in expanded_paths:
+                if raw_dir in out:
+                    out = out.replace(raw_dir, placeholder)
+            out = _CONDA_PYTHON_RE.sub(r"<conda:\g<env>>/python", out)
+            out = _WIN_USER_HOME_RE.sub("<user_home>", out)
+            out = _POSIX_USER_HOME_RE.sub("<user_home>", out)
+            out = _PLACEHOLDER_BACKSLASH_RE.sub(lambda m: m.group(0).replace("\\", "/"), out)
+            out = _RAW_SK_RE.sub("<redacted-sk>", out)
+            out = _RAW_LONG_FG_RE.sub(lambda m: mask_fluxgate_key(m.group(0)), out)
+            return out
+        if isinstance(node, Mapping):
+            return {str(k): _clean(v) for k, v in node.items()}
+        if isinstance(node, (list, tuple)):
+            return [_clean(item) for item in node]
+        return node
+
+    return _clean(value)
 
 
 def resolve_rag_mcp_root(candidate: str | Path) -> Path | None:
@@ -1072,8 +1140,9 @@ def _parse_m7_prometheus_metrics(raw_metrics: str) -> dict[str, Any]:
     base = parse_prometheus_snapshot(raw_metrics)
     router_failover_total = 0.0
     insufficient_quota_total = 0.0
+    reconciler_reclaimed: float | None = None
     reconciler_drift_detected: float | None = None
-    reconciler_max_abs_drift: float | None = None
+    reconciler_max_drift: float | None = None
 
     for raw_line in raw_metrics.splitlines():
         line = raw_line.strip()
@@ -1095,17 +1164,23 @@ def _parse_m7_prometheus_metrics(raw_metrics: str) -> dict[str, Any]:
             and 'reason="insufficient_quota"' in expr
         ):
             insufficient_quota_total += val
+        elif expr == "fluxgate_reconciler_reclaimed_total":
+            reconciler_reclaimed = val
         elif expr == "fluxgate_reconciler_drift_detected_total":
             reconciler_drift_detected = val
-        elif expr == "fluxgate_reconciler_last_max_abs_drift_micros":
-            reconciler_max_abs_drift = val
+        elif expr in {
+            "fluxgate_reconciler_last_max_drift_micros",
+            "fluxgate_reconciler_last_max_abs_drift_micros",
+        }:
+            reconciler_max_drift = val
 
     return {
         **base,
         "fluxgate_router_failover_total": round(router_failover_total, 1),
         "fluxgate_quota_rejected_insufficient_quota": round(insufficient_quota_total, 1),
+        "fluxgate_reconciler_reclaimed_total": reconciler_reclaimed,
         "fluxgate_reconciler_drift_detected_total": reconciler_drift_detected,
-        "fluxgate_reconciler_last_max_abs_drift_micros": reconciler_max_abs_drift,
+        "fluxgate_reconciler_last_max_drift_micros": reconciler_max_drift,
     }
 
 
@@ -1311,6 +1386,7 @@ async def _audit_tenants_via_admin_and_storage(
         "reconciler": {
             "lock_acquired": reconcile_stats.lock_acquired,
             "tenants_checked": reconcile_stats.tenants_checked,
+            "reservations_reclaimed": reconcile_stats.reservations_reclaimed,
             "drift_detected_count": reconcile_stats.drift_detected_count,
             "tenants_repaired": reconcile_stats.tenants_repaired,
             "max_abs_drift_micros": reconcile_stats.max_abs_drift_micros,
@@ -1354,10 +1430,23 @@ async def run_rag_mcp_demo(
     fernet_key = Fernet.generate_key().decode("ascii")
     channel_api_key = f"sk-mock-upstream-{secrets.token_hex(8)}"
     secret_replacements: dict[str, str] = {
-        admin_token: mask_fluxgate_key(admin_token),
-        fernet_key: mask_fluxgate_key(fernet_key),
-        channel_api_key: mask_fluxgate_key(channel_api_key),
+        admin_token: "<redacted-admin-token>",
+        fernet_key: "<redacted-fernet-key>",
+        channel_api_key: "<redacted-channel-key>",
     }
+    path_replacements: list[tuple[Path, str]] = [
+        (Path(tempfile.gettempdir()), "<temp_dir>"),
+        (_REPO_ROOT, "<fluxgate_repo>"),
+        (Path.home(), "<user_home>"),
+    ]
+    if "fluxgate" in Path(sys.executable).parts:
+        path_replacements.append((Path(sys.executable), "<conda:fluxgate>/python"))
+    if "RAG_MCP" in resolved_rag_python.parts:
+        path_replacements.append((resolved_rag_python, "<conda:RAG_MCP>/python"))
+    if discovered_rag_root is not None:
+        path_replacements.append((discovered_rag_root, "<MODULAR-RAG-MCP-SERVER>"))
+        if discovered_rag_root.parent.name == discovered_rag_root.name:
+            path_replacements.append((discovered_rag_root.parent, "<MODULAR-RAG-MCP-SERVER>"))
 
     try:
         async with mysql_engine.connect() as conn:
@@ -1384,6 +1473,13 @@ async def run_rag_mcp_demo(
             rag_runtime_dir = tmp_dir / "rag_runtime"
             worker_tmp.mkdir(parents=True, exist_ok=True)
             rag_runtime_dir.mkdir(parents=True, exist_ok=True)
+            path_replacements.extend(
+                [
+                    (rag_runtime_dir, "<temp_dir>"),
+                    (worker_tmp, "<temp_dir>"),
+                    (tmp_dir, "<temp_dir>"),
+                ]
+            )
 
             p_primary, p_backup, p_gateway = _allocate_free_ports(3)
             primary_url = f"http://127.0.0.1:{p_primary}"
@@ -1964,11 +2060,19 @@ async def run_rag_mcp_demo(
             },
         }
 
-        sanitized_report: dict[str, Any] = redact_secrets(raw_report, secret_replacements)
+        sanitized_report: dict[str, Any] = sanitize_report_payload(
+            raw_report,
+            secret_replacements=secret_replacements,
+            path_replacements=path_replacements,
+        )
         serialized = json.dumps(sanitized_report, indent=2, ensure_ascii=False) + "\n"
         for raw_secret in secret_replacements:
             if raw_secret and raw_secret in serialized:
                 raise AssertionError("Raw secret leaked into serialized M7 report JSON")
+        if _RAW_SK_RE.search(serialized) or _RAW_LONG_FG_RE.search(serialized):
+            raise AssertionError("Unredacted sk-/fg- credential leaked into M7 report JSON")
+        if _WIN_USER_HOME_RE.search(serialized) or _POSIX_USER_HOME_RE.search(serialized):
+            raise AssertionError("Local user directory path leaked into M7 report JSON")
 
         target_out = output_path if output_path is not None else DEFAULT_OUTPUT_JSON
         target_out.parent.mkdir(parents=True, exist_ok=True)
@@ -2075,6 +2179,7 @@ __all__ = [
     "render_runtime_rag_yaml",
     "resolve_rag_mcp_root",
     "run_rag_mcp_demo",
+    "sanitize_report_payload",
     "validate_rag_settings_dict",
 ]
 

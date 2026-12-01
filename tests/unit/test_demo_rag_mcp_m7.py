@@ -288,6 +288,55 @@ def test_mask_fluxgate_key_and_recursive_redaction() -> None:
     assert masked in serialized
 
 
+def test_sanitize_report_payload_scrubs_local_paths_and_credentials(tmp_path: Path) -> None:
+    """报告脱敏逻辑必须清洗本机临时目录、Conda 解释器、下游目录、用户主目录及残余 sk-/fg- 凭证。"""
+    demo = _load_demo_rag_mcp_module()
+
+    fake_rag_outer = tmp_path / "MODULAR-RAG-MCP-SERVER-main"
+    fake_rag_inner = fake_rag_outer / "MODULAR-RAG-MCP-SERVER-main"
+    fake_runtime_tmp = tmp_path / "fluxgate_m7_rag_xyz" / "rag_runtime"
+    fake_trace = fake_runtime_tmp / "traces_main.jsonl"
+
+    raw_payload = {
+        "key_prefix": "fg-AbCdE****",
+        "leaked_fg": "fg-UnmaskedLongSecretKey987654321",
+        "leaked_sk": "Bearer sk-upstreamLiveKey123456",
+        "leaked_admin": "m7-admin-super-secret",
+        "paths": [
+            str(fake_trace),
+            r"H:\Anaconda\envs\fluxgate\python.exe",
+            r"H:\Anaconda\envs\RAG_MCP\python.exe",
+            str(fake_rag_inner / "src" / "core" / "settings.py"),
+            r"C:\Users\alice_dev\AppData\Local\Temp\probe.json",
+        ],
+    }
+
+    sanitized = demo.sanitize_report_payload(
+        raw_payload,
+        secret_replacements={"m7-admin-super-secret": "<redacted-admin-token>"},
+        path_replacements=[
+            (fake_runtime_tmp, "<temp_dir>"),
+            (fake_rag_inner, "<MODULAR-RAG-MCP-SERVER>"),
+            (fake_rag_outer, "<MODULAR-RAG-MCP-SERVER>"),
+        ],
+    )
+    dumped = json.dumps(sanitized, ensure_ascii=False)
+
+    assert sanitized["key_prefix"] == "fg-AbCdE****"
+    assert sanitized["leaked_fg"] == "fg-Unmas****"
+    assert "sk-" not in dumped
+    assert "m7-admin-super-secret" not in dumped
+    assert "alice_dev" not in dumped
+    assert "Anaconda" not in dumped
+    assert sanitized["paths"] == [
+        "<temp_dir>/traces_main.jsonl",
+        "<conda:fluxgate>/python",
+        "<conda:RAG_MCP>/python",
+        "<MODULAR-RAG-MCP-SERVER>/src/core/settings.py",
+        "<user_home>/AppData/Local/Temp/probe.json",
+    ]
+
+
 async def test_storage_safety_gate_refuses_dirty_mysql_or_redis_without_force_clean() -> None:
     """复用 ensure_empty_or_clean_storage：存在残留数据且未传 --force-clean 时拒绝且不删原数据。"""
     demo = _load_demo_rag_mcp_module()
@@ -431,27 +480,40 @@ def test_standalone_yaml_client_covers_all_four_scenarios(
 
 
 def test_m7_docs_and_readme_links_and_mermaid_hygiene() -> None:
-    """确保 M7 文档与 README 导航完整同步，且 Mermaid 图表不含字面量 \\n 或 HTML 标签。"""
+    """确保 M7 文档、实测产物与 README 导航完整同步，代码块无盘符硬编码且 Mermaid 图表纯净。"""
     doc_path = REPO_ROOT / "docs" / "M7_RAG_MCP_INTEGRATION.md"
     readme_path = REPO_ROOT / "README.md"
+    report_path = REPO_ROOT / "benchmarks" / "results" / "m7_rag_mcp_demo.json"
     assert doc_path.is_file()
+    assert report_path.is_file()
 
     doc_text = doc_path.read_text(encoding="utf-8")
     readme_text = readme_path.read_text(encoding="utf-8")
     assert "docs/M7_RAG_MCP_INTEGRATION.md" in readme_text
     assert "scripts/demo_rag_mcp.py" in readme_text
+    assert "benchmarks/results/m7_rag_mcp_demo.json" in readme_text
+    assert "benchmarks/results/m7_rag_mcp_demo.json" in doc_text
+    assert "### 4.3 本机真实双项目闭环实测结果摘要" in doc_text
 
     in_mermaid = False
+    in_code_block = False
     mermaid_blocks = 0
     for line in doc_text.splitlines():
         stripped = line.strip()
         if stripped == "```mermaid":
             in_mermaid = True
+            in_code_block = True
             mermaid_blocks += 1
             continue
-        if in_mermaid and stripped == "```":
-            in_mermaid = False
+        if stripped.startswith("```") and not in_code_block:
+            in_code_block = True
             continue
+        if in_code_block and stripped == "```":
+            in_mermaid = False
+            in_code_block = False
+            continue
+        if in_code_block and not in_mermaid:
+            assert "H:\\Anaconda" not in line, f"Hardcoded local Python path in code block: {line}"
         if in_mermaid:
             assert r"\n" not in line, f"Literal \\n found in Mermaid line: {line}"
             assert "<br" not in line.lower(), f"HTML tag found in Mermaid line: {line}"

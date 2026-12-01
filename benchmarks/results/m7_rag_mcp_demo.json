@@ -1,0 +1,239 @@
+{
+  "run_id": "caa3a344-be4c-4a4e-bb9a-282bd49240f5",
+  "generated_at": "2026-12-01T07:08:00.871906+00:00",
+  "milestone": "M7",
+  "driver_mode": "real_modular_rag_mcp",
+  "environment": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "system": "Windows",
+    "fluxgate_python_version": "3.12.16",
+    "rag_driver_python_version": "3.10.20",
+    "rag_repo_detected": true,
+    "rag_repo_folder_name": "MODULAR-RAG-MCP-SERVER-main",
+    "mysql_version": "8.0.46",
+    "redis_version": "7.4.12",
+    "topology": "MODULAR-RAG-MCP-SERVER (YAML OpenAILLM) -> FluxGate (uvicorn + workers) -> Primary/Backup mock_upstream"
+  },
+  "tenants": {
+    "main_tenant": {
+      "tenant_id": 6,
+      "key_id": 5,
+      "key_prefix": "fg-Ss-FI****",
+      "initial_balance_micros": 100000000
+    },
+    "tight_quota_tenant": {
+      "tenant_id": 7,
+      "key_id": 6,
+      "key_prefix": "fg-P8V0b****",
+      "initial_balance_micros": 1
+    }
+  },
+  "scenarios": {
+    "scenario_1_yaml_zero_code_chat": {
+      "passed": true,
+      "elapsed_ms": 2584.64,
+      "provider": "openai",
+      "llm_class": "OpenAILLM",
+      "upstream_model_returned": "mock-gpt-4o-mini",
+      "response_preview": "FluxGate unified LLM gateway verified: zero-invasion YAML routing and exact integer micro-billing are active.",
+      "usage": {
+        "prompt_tokens": 11,
+        "completion_tokens": 14,
+        "total_tokens": 25
+      }
+    },
+    "scenario_2_concurrent_refiner_and_enricher": {
+      "passed": true,
+      "elapsed_ms": 4130.6,
+      "chunk_refiner": {
+        "input_chunks": 3,
+        "refined_by_llm_count": 3,
+        "trace_stage": {
+          "total_chunks": 3,
+          "success_count": 3,
+          "llm_enhanced_count": 3,
+          "fallback_count": 0,
+          "use_llm": true,
+          "parallel": true,
+          "max_workers": 3
+        }
+      },
+      "metadata_enricher": {
+        "input_chunks": 2,
+        "enriched_by_llm_count": 2,
+        "sample_extracted_metadata": {
+          "title": "FluxGate Zero-Overdraft Streaming Billing",
+          "summary": "Atomic Redis Lua pre-freeze and shielded settlement guarantee non-negative tenant balances across concurrent RAG workloads.",
+          "tags": [
+            "FluxGate",
+            "Redis Lua",
+            "Streaming Billing",
+            "Modular RAG",
+            "Zero Overdraft"
+          ]
+        },
+        "trace_stage": {
+          "total_chunks": 2,
+          "success_count": 2,
+          "llm_enhanced_count": 2,
+          "fallback_count": 0,
+          "use_llm": true,
+          "parallel": true,
+          "max_workers": 2
+        }
+      }
+    },
+    "scenario_3_llm_reranker_transparent_failover": {
+      "passed": true,
+      "elapsed_ms": 1954.35,
+      "reranker_class": "LLMReranker",
+      "top_passage_id": "p2",
+      "top_rerank_score": 3.0,
+      "ordered_passage_ids": [
+        "p2",
+        "p3",
+        "p1"
+      ],
+      "primary_fault_attempts": 1,
+      "backup_served_requests": 1
+    },
+    "scenario_4_quota_402_graceful_degradation_and_audit": {
+      "passed": true,
+      "elapsed_ms": 2618.6,
+      "direct_probe_http_402_verified": true,
+      "direct_probe_error_type": "OpenAILLMError",
+      "direct_probe_error_message": "[OpenAI] API error (HTTP 402): Insufficient quota balance to cover the estimated maximum cost of this request",
+      "chunk_refiner_fallback": {
+        "input_chunks": 2,
+        "refined_by_rule_count": 2,
+        "html_and_footer_stripped": true,
+        "trace_stage": {
+          "total_chunks": 2,
+          "success_count": 2,
+          "llm_enhanced_count": 0,
+          "fallback_count": 2,
+          "use_llm": true,
+          "parallel": true,
+          "max_workers": 2
+        }
+      },
+      "upstream_requests_leaked_on_402": 0,
+      "isolated_trace_lines": {
+        "main_tenant_traces": 4,
+        "tight_tenant_traces": 1
+      },
+      "accounting_and_reconciler_audit": {
+        "reconciler": {
+          "lock_acquired": true,
+          "tenants_checked": 2,
+          "reservations_reclaimed": 0,
+          "drift_detected_count": 0,
+          "tenants_repaired": 0,
+          "max_abs_drift_micros": 0
+        },
+        "invariant_audit": {
+          "passed": true,
+          "min_sampled_redis_balance_micros": 1,
+          "negative_sample_count": 0,
+          "reconciler_drift_count": 0,
+          "max_discrepancy_micros": 0,
+          "violations": [],
+          "tenants": [
+            {
+              "tenant_id": 6,
+              "initial_balance_micros": 100000000,
+              "final_mysql_balance_micros": 99999719,
+              "final_redis_balance_micros": 99999719,
+              "mysql_deducted_micros": 281,
+              "consume_ledger_sum_micros": 281,
+              "consume_ledger_count": 7,
+              "request_log_cost_sum_micros": 281,
+              "request_log_count": 7,
+              "discrepancy_micros": 0
+            },
+            {
+              "tenant_id": 7,
+              "initial_balance_micros": 1,
+              "final_mysql_balance_micros": 1,
+              "final_redis_balance_micros": 1,
+              "mysql_deducted_micros": 0,
+              "consume_ledger_sum_micros": 0,
+              "consume_ledger_count": 0,
+              "request_log_cost_sum_micros": 0,
+              "request_log_count": 0,
+              "discrepancy_micros": 0
+            }
+          ]
+        },
+        "admin_api_verification": {
+          "tenant_6": {
+            "tenant_id": 6,
+            "consume_ledger_count": 7,
+            "consume_ledger_sum_micros": 281,
+            "request_log_count": 7,
+            "request_log_cost_sum_micros": 281,
+            "fallback_request_count": 1,
+            "backup_channel_failover_logged": true,
+            "usage_summary": {
+              "total_requests": 7,
+              "success_requests": 7,
+              "error_requests": 0,
+              "fallback_requests": 1,
+              "prompt_tokens": 1121,
+              "completion_tokens": 183,
+              "total_cost_micros": 281
+            }
+          },
+          "tenant_7": {
+            "tenant_id": 7,
+            "consume_ledger_count": 0,
+            "consume_ledger_sum_micros": 0,
+            "request_log_count": 0,
+            "request_log_cost_sum_micros": 0,
+            "fallback_request_count": 0,
+            "backup_channel_failover_logged": false,
+            "usage_summary": {
+              "total_requests": 0,
+              "success_requests": 0,
+              "error_requests": 0,
+              "fallback_requests": 0,
+              "prompt_tokens": 0,
+              "completion_tokens": 0,
+              "total_cost_micros": 0
+            }
+          }
+        },
+        "metrics_snapshot": {
+          "fluxgate_http_requests_total": 33.0,
+          "fluxgate_proxy_requests_total": 7.0,
+          "fluxgate_ratelimit_rejected_total": 0.0,
+          "fluxgate_quota_rejected_total": 3.0,
+          "fluxgate_redis_scrape_up": 1.0,
+          "stream_backlog_entries": {
+            "billing_ledger": 7.0,
+            "request_logs": 7.0,
+            "billing_dlq": 0.0
+          },
+          "stream_pending_entries": {
+            "fluxgate_stream_pending_entries{group=\"fluxgate_billing\",stream=\"billing_ledger\"}": 0.0,
+            "fluxgate_stream_pending_entries{group=\"fluxgate_request_logs\",stream=\"request_logs\"}": 0.0
+          },
+          "fluxgate_router_failover_total": 1.0,
+          "fluxgate_quota_rejected_insufficient_quota": 3.0,
+          "fluxgate_reconciler_reclaimed_total": 0.0,
+          "fluxgate_reconciler_drift_detected_total": 0.0,
+          "fluxgate_reconciler_last_max_drift_micros": 0.0
+        },
+        "all_invariants_passed": true
+      }
+    }
+  },
+  "summary": {
+    "all_passed": true,
+    "driver_mode": "real_modular_rag_mcp",
+    "total_gateway_llm_calls_succeeded": 7,
+    "total_gateway_402_interceptions": 3,
+    "section_1_3_max_discrepancy_micros": 0,
+    "total_elapsed_seconds": 14.336
+  }
+}
