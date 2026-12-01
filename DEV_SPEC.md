@@ -568,6 +568,21 @@ fluxgate/                              # 工作区根目录 (H:\Project\后端)
   - **任务 B（Locust 压测套件 + 造数与全链路压测运行器）**：`benchmarks/__init__.py`、`benchmarks/locustfile.py`、`scripts/seed_demo.py`、`scripts/run_benchmark.py`、`tests/unit/test_benchmark_tools_m6.py`、`tests/e2e/test_locust_and_seed_m6.py`。
   - **合流实测与报告阶段（任务 A/B 合入后在无竞争负载下统一执行）**：运行 `explain_audit.py` 与 `run_benchmark.py` 生成 `benchmarks/results/{explain_audit,latest_benchmark}.json`，据此撰写 `docs/BENCHMARK_REPORT.md` 并完成 `README.md` 最终打磨。
 
+### 6.13 M7 契约：与 `MODULAR-RAG-MCP-SERVER` 零侵入 YAML 上下游闭环联调演示（v1.9 新增）
+
+- **零侵入设计原则（严禁修改下游仓库源码与用户私有 `config/settings.yaml`）**：
+  - 下游项目 `MODULAR-RAG-MCP-SERVER` 采用可插拔配置驱动架构（`src.core.settings.load_settings(yaml_path)` + `src.libs.llm.LLMFactory` 注册 `openai` -> `OpenAILLM(base_url, api_key, model)`）。
+  - 联调全程对下游仓库目录（默认自动探测本机嵌套路径 `H:\Project\MODULAR-RAG-MCP-SERVER-main\MODULAR-RAG-MCP-SERVER-main` 或外层目录 / `--rag-repo` / `RAG_MCP_REPO_PATH`）保持 **100% 只读**：在临时目录动态生成独立的 `settings.fluxgate.runtime.yaml`，将 `llm.provider="openai"`、`llm.base_url="http://127.0.0.1:<gateway_port>/v1"`、`llm.api_key="fg-..."`、`llm.model="gpt-4o-mini"` 指向 FluxGate 数据面。
+- **交付物清单**：
+  1. **`examples/rag_mcp/settings.fluxgate.yaml`**：可直接复制到 `MODULAR-RAG-MCP-SERVER` 使用的标准脱敏 YAML 配置模板（含 `llm`、`vision_llm`、`rerank.provider="llm"`、`ingestion.chunk_refiner.use_llm=true`、`ingestion.metadata_enricher.use_llm=true` 对接说明）。
+  2. **`scripts/demo_rag_mcp.py`**：一键可复现上下游闭环演示编排脚本（带非空存储防误删门禁 `--force-clean`），自动拉起主备 `mock_upstream`、FluxGate 网关与后台三 Worker，调用 `seed_demo.seed_environment` 签发租户密钥，动态生成临时 YAML 并驱动真实 `MODULAR-RAG-MCP-SERVER` 组件（支持 `--rag-python` 优先选用 `RAG_MCP` 环境解释器或当前解释器；若 CI 环境未检出下游仓库则支持 `--standalone-fallback` 协议等价模拟）完成 **4 大上下游协同场景**：
+     - **场景 1（基础可插拔接入）**：`load_settings(yaml)` → `LLMFactory.create(settings).chat(...)` 直连 FluxGate 完成对话补全并返回精确 `usage`；
+     - **场景 2（知识摄取并发链路 C5 + C6）**：`ChunkRefiner`（`ThreadPoolExecutor` 多线程并发调用）与 `MetadataEnricher` 经 FluxGate 完成多文档块智能润色（`refined_by == "llm"`）与结构化标题/摘要/标签抽取（`enriched_by == "llm"`），同时验证 FluxGate 并发租约与预冻结结算；
+     - **场景 3（查询重排高可用容灾 B7.7 × M5 故障转移）**：主渠道注入 `500` 故障期间运行 `LLMReranker.rerank(query, candidates)`，验证 FluxGate 首包前无感切换备用渠道返回合法 JSON 评分数组，使下游 RAG 重排 **100% 成功零降级**，且 `request_logs.fallback_count >= 1`；
+     - **场景 4（紧配额拦截 402 × 下游优雅降级 + 全链路对账审计）**：使用仅剩微不足道余额的受限租户 Key 触发 FluxGate `402 insufficient_quota`，验证 `MODULAR-RAG-MCP-SERVER` 的 `ChunkRefiner` 自动捕获 `OpenAILLMError` 并优雅回退至规则清理（`refined_by == "rule"`）；最后等待 Worker 排空并经 `/admin/tenants/{id}/ledgers`、`/admin/tenants/{id}/request-logs`、`/admin/tenants/{id}/analytics/usage`、`/metrics` 与 `Reconciler` 验证第 1.3 节资金不变式（`MySQL.balance == Redis.balance`、账实零偏差）！
+  3. **`docs/M7_RAG_MCP_INTEGRATION.md` 与 `README.md` 更新**：记录双项目上下游调用拓扑图、YAML 零代码切换指南、本机真实联调输出摘要与跨项目面试亮点。
+  4. **测试覆盖**：`tests/unit/test_demo_rag_mcp_m7.py`（YAML 模板与渲染、嵌套仓库路径探测、脱敏校验）与 `tests/e2e/test_rag_mcp_closed_loop_m7.py`（端到端闭环验证）。
+
 ---
 
 ## 7. 存储层设计
